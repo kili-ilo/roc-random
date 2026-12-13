@@ -25,3 +25,30 @@ jobs:
       - run: roc version
 
       - run: ./ci/all_tests.sh
+
+  # Checks the Xoshiro module against Vigna's C reference implementation and
+  # Rust's rand_xoshiro, and that the PractRand and benchmark apps still build.
+  xoshiro-reference:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read pinned Roc version
+        id: roc
+        run: ./ci/pinned_roc_version.sh >> "$GITHUB_OUTPUT"
+
+      - name: Install Roc
+        uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
+        with:
+          version: ${{ steps.roc.outputs.version }}
+          nightly-tag: ${{ steps.roc.outputs.nightly_tag }}
+
+      - run: roc fmt --check ci/xoshiro
+
+      - name: Compare with C and Rust reference implementations
+        run: ./ci/xoshiro/check_reference.sh
+
+      - name: Check PractRand and benchmark apps
+        run: |
+          roc check ci/xoshiro/practrand.roc
+          roc check ci/xoshiro/bench.roc

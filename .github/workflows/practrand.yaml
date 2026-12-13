@@ -1,0 +1,68 @@
+# Runs PractRand on the Xoshiro generator's Roc output. Started by hand; a
+# 64 GB run takes about 10 minutes. See ci/xoshiro/README.md for results and
+# for how to run larger tests locally.
+name: PractRand
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Stream to test: xoshiro, interleaved, or pcg"
+        required: true
+        default: xoshiro
+        type: choice
+        options: [xoshiro, interleaved, pcg]
+      seed:
+        description: "Seed (first seed for interleaved)"
+        required: true
+        default: "42"
+        type: string
+      length:
+        description: "Bytes to test, as PractRand's -tlmax, e.g. 16GB"
+        required: true
+        default: 64GB
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  practrand:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read pinned Roc version
+        id: roc
+        run: ./ci/pinned_roc_version.sh >> "$GITHUB_OUTPUT"
+
+      - name: Install Roc
+        uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
+        with:
+          version: ${{ steps.roc.outputs.version }}
+          nightly-tag: ${{ steps.roc.outputs.nightly_tag }}
+
+      - name: Build PractRand
+        run: ./ci/xoshiro/build_practrand.sh "$RUNNER_TEMP/practrand"
+
+      - name: Build stream app
+        run: roc build ci/xoshiro/practrand.roc --output="$RUNNER_TEMP/practrand-stream"
+
+      - name: Run PractRand
+        env:
+          MODE: ${{ inputs.mode }}
+          SEED: ${{ inputs.seed }}
+          LENGTH: ${{ inputs.length }}
+        run: |
+          set -o pipefail
+          word=stdin64
+          if [ "$MODE" = pcg ]; then word=stdin32; fi
+          "$RUNNER_TEMP/practrand-stream" "$MODE" "$SEED" 2>/dev/null \
+            | "$RUNNER_TEMP/practrand/RNG_test" "$word" -tlmax "$LENGTH" -multithreaded \
+            | tee practrand.txt || true
+          {
+            echo '```'
+            tail -n 40 practrand.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

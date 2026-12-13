@@ -35,6 +35,7 @@ See the `examples/*.roc` files for complete runnable examples:
 - `state-threading.roc` uses `step` and `next` to draw several values in order.
 - `variants.roc` uses `seed_variant` to make independent streams.
 - `color.roc` builds a color record from several byte generators.
+- `xoshiro.roc` uses the `Xoshiro` generator, including `jump` for independent streams.
 
 Here is a minimal preview:
 
@@ -52,6 +53,42 @@ generate_ten_numbers = Random.list(generate_a_number, 10)
 
 Stdout.line!(Str.join_with(numbers.map(U32.to_str), "\n"))
 ```
+
+## Choosing a generator
+
+The package has two modules with the same API: `Random` and `Xoshiro`.
+Both give you `Generator`s, `step`/`next`, `map`/`map2`/`chain`, the
+record builder, bounded integers, floats, `bool`, `list`, `shuffle`, and
+`choice`. To switch, change `Random.` to `Xoshiro.`:
+
+```roc
+import rand.Xoshiro
+
+dice = Xoshiro.list(Xoshiro.bounded_u8(1, 6), 5)
+{ value: rolls, .. } = Xoshiro.step(Xoshiro.seed(1234), dice)
+```
+
+| | `Random` | `Xoshiro` |
+| --- | --- | --- |
+| Algorithm | PCG RXS-M-XS 32/32 | xoshiro256++ |
+| State | 32 bits | 256 bits |
+| Period of one stream | 2^32 (about 4.3 billion values) | 2^256 - 1 |
+| Output per step | 32 bits | 64 bits |
+| Seed | `U32` | `U64` (expanded with SplitMix64) |
+| Independent streams | `seed_variant` (2^31 sequences) | `jump`, `long_jump` (2^128 streams) |
+| Step backward | `rewind` | no |
+| Matches | [pcg-c](https://github.com/imneme/pcg-c) | Rust's [`rand_xoshiro`](https://docs.rs/rand_xoshiro) `seed_from_u64` |
+
+Use `Xoshiro` when you need many values (more than a few hundred million
+from one seed), 64-bit numbers, or several independent streams, for
+example in simulations, Monte Carlo methods, or property testing.
+`Random` is fine for games and small jobs, and is the one to use if you
+need `rewind`.
+
+`Xoshiro` is checked against the reference C implementation and Rust's
+`rand_xoshiro` in CI, and its Roc output passes PractRand. See
+[`ci/xoshiro/README.md`](ci/xoshiro/README.md) for the evidence and how to
+rerun it. Neither generator is suitable for cryptography.
 
 ## Documentation
 
