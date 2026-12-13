@@ -1,8 +1,8 @@
 # (Pseudo-)Randomness for Roc
 
-A [Roc](https://github.com/roc-lang/roc) library for deterministic pseudorandom number generation.
+A [Roc](https://github.com/roc-lang/roc) library for deterministic pseudorandom number generation and probability distributions.
 
-`roc-random` turns caller-supplied seeds into numbers, booleans, lists, shuffles, and weighted choices without performing any host effects. Because the library is pure, callers bring their own seed from whatever source their platform exposes (a clock, OS entropy, or a fixed constant for reproducible runs).
+`roc-random` turns caller-supplied seeds into integers, floats, booleans, lists, shuffles, weighted choices, and common continuous and discrete distributions without performing any host effects. Because the library is pure, callers bring their own seed from whatever source their platform exposes (a clock, OS entropy, or a fixed constant for reproducible runs).
 
 Contributions and feedback are welcome.
 
@@ -30,7 +30,7 @@ state = Random.init({ seed: 1234 })
 { value: numbers, .. } = Random.step(state, generate_ten_numbers)
 ```
 
-Override `stream` or `algorithm` in the same record when you want independent streams or PCG32:
+Override `stream` or `algorithm` in the same record when you want independent streams or a different backing PRNG:
 
 ```roc
 # Independent streams from one seed
@@ -40,9 +40,26 @@ worker_b = Random.init({ seed: 1234, stream: 1 })
 # Advance an existing state to an independent stream
 next_worker = worker_a.next_stream()
 
-# Select PCG32 through the same entry point
+# Select PCG32 or counter-based Philox-4x64-10 through the same entry point
 pcg_state = Random.init({ seed: 1234, algorithm: Pcg })
+philox_state = Random.init({ seed: 1234, algorithm: Philox })
 ```
+
+## Non-uniform distributions
+
+Parameterized distributions use nominal config records with defaulted fields and validate parameters at construction time:
+
+```roc
+latency_ms = Random.normal({ mean: 50.0, std_dev: 8.0, bounds: Above(0.0) })?
+arrivals = Random.poisson({ lambda: 3.5 })?
+heads = Random.binomial({ trials: 10, probability: 0.5 })?
+estimate = Random.pert({ lo: 2.0, mode: 4.0, hi: 12.0 })?
+```
+
+Available distributions:
+- **Continuous**: `standard_normal`, `normal`, `log_normal`, `standard_exponential`, `exponential`, `triangular`, `pert`, `gamma`, `beta`, `quantiles`, plus `unit_open_f64` (strictly inside `[2^-53, 1 - 2^-53]`).
+- **Discrete**: `bernoulli`, `geometric`, `poisson`, `neg_bin`, `binomial`.
+- **Weighted selection**: `choice_weighted` / `choice_weighted_try` and the `weighted` / `weighted_try` generator mixture combinator (`O(log K)` per draw).
 
 ## Examples
 
@@ -56,30 +73,31 @@ Runnable examples live in `examples/`:
 - `state-threading.roc`: chain draws with `step` and `next`.
 - `variants.roc`: create independent streams with `stream` and `next_stream`.
 - `color.roc`: build an RGBA record from byte generators.
-- `advanced.roc`: use `Advanced.Xoshiro` (`jump`, `long_jump`) and `Advanced.Pcg` (`fast_forward`, `rewind`).
+- `distributions.roc`: sample from normal, Poisson, binomial, and PERT distributions.
+- `advanced.roc`: use `Advanced.Xoshiro` (`jump`, `long_jump`), `Advanced.Pcg` (`fast_forward`, `rewind`), and `Advanced.Philox` (`seek`).
 
 ## Algorithms and `Advanced`
 
-Most code only needs `Random`. Import `rand.Advanced` (or `rand.Advanced.Xoshiro` / `rand.Advanced.Pcg`) when you need algorithm-specific operations or want to avoid the tag dispatch on `Random.State`.
+Most code only needs `Random`. Import `rand.Advanced` (or `rand.Advanced.Xoshiro`, `rand.Advanced.Pcg`, `rand.Advanced.Philox`, `rand.Advanced.Math`) when you need algorithm-specific operations, zero dispatch overhead on `State`, or the deterministic binary64 math helpers (`ln`, `exp`, `expm1`, `log1p`, `norm_cdf`, `phi_diff`, `norm_inv_cdf`, `lgamma`, `inc_beta`).
 
-| | `Random` (default) | `Advanced.Xoshiro` | `Advanced.Pcg` |
-| --- | --- | --- | --- |
-| Algorithm | xoshiro256++ (configurable to `Pcg`) | xoshiro256++ | PCG RXS-M-XS 32/32 |
-| State size | 256 bits (default) | 256 bits | 32 bits |
-| Stream period | 2^256 - 1 | 2^256 - 1 | 2^32 (~4.3 billion) |
-| Output per step | 64 bits | 64 bits | 32 bits |
-| Seeding | `Random.init({ seed, algorithm?, stream? })` | `seed : U64 -> State` (SplitMix64) | `seed : U32 -> State`, `seed_variant` |
-| Independent streams | `stream` field / `next_stream` | `jump` (2^128), `long_jump` (2^192) | `seed_variant` (2^31 sequences) |
-| Seek forward / backward | — | — | `fast_forward`, `rewind` |
-| Reference parity | matches `Advanced` when `stream: 0` | Rust [`rand_xoshiro`](https://docs.rs/rand_xoshiro) | [pcg-c](https://github.com/imneme/pcg-c) |
+| | `Random` (default) | `Advanced.Xoshiro` | `Advanced.Pcg` | `Advanced.Philox` |
+| --- | --- | --- | --- | --- |
+| Algorithm | xoshiro256++ (configurable) | xoshiro256++ | PCG RXS-M-XS 32/32 | Philox-4x64-10 |
+| State size | 256 bits (default) | 256 bits | 32 bits | 128-bit key + 256-bit counter |
+| Stream period | 2^256 - 1 | 2^256 - 1 | 2^32 (~4.3 billion) | 2^258 words |
+| Output per step | 64 bits | 64 bits | 32 bits | 64 bits (4-word blocks) |
+| Seeding | `Random.init({ seed, algorithm?, stream? })` | `seed : U64 -> State` | `seed`, `seed_variant` | `seed`, `seed_stream`, `from_key_counter` |
+| Independent streams | `stream` field / `next_stream` | `jump` (2^128), `long_jump` (2^192) | `seed_variant` (2^31) | `stream` counter lane (2^64) |
+| Random-access seek | — | — | `fast_forward`, `rewind` | `seek` (O(1)) |
+| Reference parity | matches `Advanced` when `stream: 0` | Rust [`rand_xoshiro`](https://docs.rs/rand_xoshiro) | [pcg-c](https://github.com/imneme/pcg-c) | Random123 / NumPy `Philox` |
 
-Neither generator is cryptographically secure. Do not use them for keys, tokens, or secrets.
+None of these generators are cryptographically secure. Do not use them for keys, tokens, or secrets.
 
 ## Verification
 
 External verification tooling lives under [`verification/`](verification/README.md):
 
-- **Package tests**: `roc test package/main.roc` runs unit tests and embedded known-answer vectors for both `Advanced.Xoshiro` (Vigna's C reference and Rust's `rand_xoshiro`) and `Advanced.Pcg` (`pcg-c`), plus `Random` tests.
+- **Package tests**: `roc test package/main.roc` runs unit tests and embedded known-answer vectors for `Advanced.Xoshiro`, `Advanced.Pcg`, `Advanced.Philox`, `Math`, `Distributions`, and `Random`.
 - **Oracles (`verification/oracles/`)**: A [`roc-star`](https://github.com/lukewilliamboswell/roc-star) suite with fuzz properties, allocation checks, per-algorithm state-machine models, bitvector proofs (`Solve`), and `Bench` scaling checks. See [`verification/oracles/README.md`](verification/oracles/README.md).
 - **External reference checks (`verification/xoshiro/`)**: Local scripts that diff against Vigna's C reference and Rust's `rand_xoshiro`, plus the PractRand 0.95 harness and logs. See [`verification/xoshiro/README.md`](verification/xoshiro/README.md).
 
@@ -90,7 +108,3 @@ API docs are published at [kili-ilo.github.io/roc-random](https://kili-ilo.githu
 ## Seeding
 
 Because all functions in this package are pure, repeated runs with a fixed seed produce the same sequence. Pass a varying seed from your platform (such as system time or OS entropy) when you want different output on each run.
-
-## TODO
-
-- Support common non-uniform distributions (Gaussian, Exponential, Poisson, etc.)

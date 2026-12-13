@@ -102,23 +102,23 @@ Core :: [].{
 			if (weight.is_finite() and weight > 0.0) weight else 0.0
 		}
 
-		var $cleaned = List.with_capacity(1 + rest.len())
+		var $items = List.with_capacity(1 + rest.len())
+		var $weights = List.with_capacity(1 + rest.len())
 		var $total_weight = 0.0
-		var $last_positive = first.0
 
 		first_weight = validate_weight(first.1)
-		$cleaned = $cleaned.append((first.0, first_weight))
-		$total_weight = first_weight
 		if first_weight > 0.0 {
-			$last_positive = first.0
+			$items = $items.append(first.0)
+			$weights = $weights.append(first_weight)
+			$total_weight = first_weight
 		}
 
 		for (item, raw_weight) in rest {
 			weight = validate_weight(raw_weight)
-			$cleaned = $cleaned.append((item, weight))
-			$total_weight = $total_weight + weight
 			if weight > 0.0 {
-				$last_positive = item
+				$items = $items.append(item)
+				$weights = $weights.append(weight)
+				$total_weight = $total_weight + weight
 			}
 		}
 
@@ -126,21 +126,30 @@ Core :: [].{
 			return choice_with(first.0, rest.map(|(item, _)| item), below)
 		}
 
-		cleaned = $cleaned
-		last_positive = $last_positive
+		items = $items
+		total_weight = $total_weight
+		count = $weights.len()
 
-		make_f64(0.0, $total_weight)
+		var $cum = List.with_capacity(count)
+		var $running = 0.0
+		var $index = 0.U64
+		for weight in $weights {
+			$running = $running + weight
+			$index = $index + 1
+			entry = if ($index == count) 1.0 else $running / total_weight
+			$cum = $cum.append(entry)
+		}
+
+		cum = $cum
+
+		make_f64(0.0, 1.0)
 			|> map(
-				|rand| {
-					var $cumulative_sum = 0.0
-
-					for (item, weight) in cleaned {
-						$cumulative_sum = $cumulative_sum + weight
-						if (rand < $cumulative_sum) return item
+				|u| {
+					picked = upper_bound_f64(cum, u)
+					match items.get(picked) {
+						Ok(item) => item
+						Err(OutOfBounds) => crash "Core.choice_weighted_with: index out of bounds"
 					}
-
-					# We can only get here due to floating-point rounding error.
-					last_positive
 				},
 			)
 	}
@@ -249,11 +258,67 @@ Core :: [].{
 		F64.from_bits(bits)
 	}
 
+	## Map a raw 64-bit unsigned integer to the strictly open interval
+	## `[2^-53, 1 - 2^-53]` using the top 52 bits as exact midpoints.
+	##
+	## Never returns `0.0` or `1.0`, and satisfies exact antithetic symmetry:
+	## `1.0 - unit_open_from_u64(raw) == unit_open_from_u64(raw.bitwise_not())`.
+	unit_open_from_u64 : U64 -> F64
+	unit_open_from_u64 = |raw| (raw.shr_zf_wrap(12).to_f64() + 0.5) * two_pow_neg_52
+
+	## Smallest index `i` in `cum` such that `u < cum[i]` (clamped to the last element).
+	## Requires `cum` to be non-empty and monotonically non-decreasing.
+	upper_bound_f64 : List(F64), F64 -> U64
+	upper_bound_f64 = |cum, u| {
+		var $lo = 0.U64
+		var $hi = cum.len() - 1
+		while $lo < $hi {
+			mid = $lo + ($hi - $lo) // 2
+			val = match cum.get(mid) {
+				Ok(v) => v
+				Err(OutOfBounds) => crash "Core.upper_bound_f64: midpoint out of bounds"
+			}
+			if u < val {
+				$hi = mid
+			} else {
+				$lo = mid + 1
+			}
+		}
+		$lo
+	}
+
 	negate_wrap_u32 : U32 -> U32
 	negate_wrap_u32 = |a| a.bitwise_not().plus_wrap(1)
 
 	negate_wrap_u64 : U64 -> U64
 	negate_wrap_u64 = |a| a.bitwise_not().plus_wrap(1)
+}
+
+# 2^-52 built from its exact IEEE 754 bit pattern.
+two_pow_neg_52 : F64
+two_pow_neg_52 = F64.from_bits(0x3cb0_0000_0000_0000)
+
+## unit_open_from_u64 stays in [2^-53, 1 - 2^-53] with exact antithetic symmetry.
+expect {
+	min_u = Core.unit_open_from_u64(0)
+	max_u = Core.unit_open_from_u64(U64.highest)
+	sample = 0x1234_5678_9abc_def0.U64
+
+	min_u > 0.0
+		and max_u < 1.0
+		and min_u == F64.from_bits(0x3ca0_0000_0000_0000)
+		and 1.0 - Core.unit_open_from_u64(sample) == Core.unit_open_from_u64(sample.bitwise_not())
+}
+
+## upper_bound_f64 finds the smallest index strictly above u.
+expect {
+	cum = [0.25, 0.75, 1.0]
+	Core.upper_bound_f64(cum, 0.0) == 0
+		and Core.upper_bound_f64(cum, 0.249999) == 0
+		and Core.upper_bound_f64(cum, 0.25) == 1
+		and Core.upper_bound_f64(cum, 0.749999) == 1
+		and Core.upper_bound_f64(cum, 0.75) == 2
+		and Core.upper_bound_f64(cum, 1.0) == 2
 }
 
 ## step_down_f32 handles special values and shrinks finite numbers.

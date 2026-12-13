@@ -1,12 +1,20 @@
 import Core
+import Distributions
 
 ## xoshiro256++ algorithms, seeding, and generators.
 ##
-## Re-exported as `Advanced.Xoshiro`. Most applications should start with the
-## unified `Random` module (which already uses xoshiro256++ by default). Reach
-## for `Advanced.Xoshiro` directly when you want zero-dispatch access to the
-## 256-bit state, explicit `jump` / `long_jump`, or bit-for-bit parity with
-## Rust's `rand_xoshiro::Xoshiro256PlusPlus`.
+## Exposed as `Advanced.Xoshiro`. Most code should start with `Random` (which
+## defaults to xoshiro256++). Use `Advanced.Xoshiro` directly for zero-dispatch
+## access to the 256-bit state, explicit `jump` / `long_jump`, or bit-exact
+## parity with Rust's `rand_xoshiro::Xoshiro256PlusPlus`.
+##
+## ```roc
+## import rand.Advanced.Xoshiro
+##
+## worker_a = Xoshiro.seed(42)
+## worker_b = worker_a.jump()
+## { value, .. } = Xoshiro.step(worker_b, Xoshiro.u64)
+## ```
 ##
 ## Algorithm by David Blackman and Sebastiano Vigna (2018), see
 ## [Scrambled Linear Pseudorandom Number Generators](https://arxiv.org/abs/1805.01407).
@@ -255,6 +263,82 @@ Xoshiro :: [].{
 			{ value: Core.scale_ratio_f64(lo, hi, ratio), state: next_state }
 		}
 	}
+
+	## `Generator` for an `F64` strictly inside `(0.0, 1.0)` on the exact
+	## midpoints `[2^-53, 1 - 2^-53]`.
+	unit_open_f64 : Generator(F64)
+	unit_open_f64 = |state| {
+		{ value: raw, state: next_state } = u64(state)
+		{ value: Core.unit_open_from_u64(raw), state: next_state }
+	}
+
+	## Standard normal distribution N(0, 1) using one open-interval uniform draw.
+	standard_normal : Generator(F64)
+	standard_normal = Distributions.standard_normal(unit_open_f64)
+
+	## Standard exponential distribution Exp(1) using one open-interval uniform draw.
+	standard_exponential : Generator(F64)
+	standard_exponential = Distributions.standard_exponential(unit_open_f64)
+
+	## Bernoulli trial returning `True` with probability `p` in `[0.0, 1.0]`.
+	bernoulli : F64 -> Try(Generator(Bool), [InvalidProbability])
+	bernoulli = |p| Distributions.bernoulli(unit_open_f64, p)
+
+	## Geometric distribution counting failures before the first success (`p` in `(0.0, 1.0]`).
+	geometric : F64 -> Try(Generator(U64), [InvalidProbability])
+	geometric = |p| Distributions.geometric(unit_open_f64, p)
+
+	## Normal (Gaussian) distribution with optional truncation.
+	normal : Distributions.NormalConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
+	normal = |config| Distributions.normal(unit_open_f64, config)
+
+	## Log-normal distribution with optional truncation.
+	log_normal : Distributions.LogNormalConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
+	log_normal = |config| Distributions.log_normal(unit_open_f64, config)
+
+	## Exponential distribution with rate `lambda > 0`.
+	exponential : Distributions.ExponentialConfig -> Try(Generator(F64), [InvalidRate])
+	exponential = |config| Distributions.exponential(unit_open_f64, config)
+
+	## Triangular distribution on `[lo, hi]` with peak `mode` and optional truncation.
+	triangular : Distributions.TriangularConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
+	triangular = |config| Distributions.triangular(unit_open_f64, config)
+
+	## PERT (scaled Beta) distribution on `[lo, hi]` with optional truncation.
+	pert : Distributions.PertConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
+	pert = |config| Distributions.pert(unit_open_f64, config)
+
+	## Gamma distribution with `shape > 0` and `scale > 0`.
+	gamma : Distributions.GammaConfig -> Try(Generator(F64), [InvalidParams])
+	gamma = |config| Distributions.gamma(unit_open_f64, config)
+
+	## Beta distribution on `(0, 1)` with `alpha > 0` and `beta > 0`.
+	beta : Distributions.BetaConfig -> Try(Generator(F64), [InvalidParams])
+	beta = |config| Distributions.beta(unit_open_f64, config)
+
+	## Poisson count distribution with optional `[min, max]` truncation.
+	poisson : Distributions.PoissonConfig -> Try(Generator(U64), [InvalidParams, EmptySupport, SupportTooWide])
+	poisson = |config| Distributions.poisson(unit_open_f64, config)
+
+	## Negative binomial (NB2) count distribution with optional `[min, max]` truncation.
+	neg_bin : Distributions.NegBinConfig -> Try(Generator(U64), [InvalidParams, EmptySupport, SupportTooWide])
+	neg_bin = |config| Distributions.neg_bin(unit_open_f64, config)
+
+	## Binomial count distribution with optional `[min, max]` truncation.
+	binomial : Distributions.BinomialConfig -> Try(Generator(U64), [InvalidParams, EmptySupport, SupportTooWide])
+	binomial = |config| Distributions.binomial(unit_open_f64, config)
+
+	## Piecewise quantile distribution defined by strictly increasing `(p, value)` knots.
+	quantiles : Distributions.QuantilesConfig -> Try(Generator(F64), [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
+	quantiles = |config| Distributions.quantiles(unit_open_f64, config)
+
+	## Mixture combinator selecting a generator in O(log K) by relative weight.
+	weighted : { weight : F64, generator : Generator(a) }, List({ weight : F64, generator : Generator(a) }) -> Try(Generator(a), [InvalidWeights])
+	weighted = |first, rest| Distributions.weighted(unit_open_f64, first, rest)
+
+	## Mixture combinator over a list of weighted generators, returning `Err(ListWasEmpty)` if empty.
+	weighted_try : List({ weight : F64, generator : Generator(a) }) -> Try(Generator(a), [ListWasEmpty, InvalidWeights])
+	weighted_try = |entries| Distributions.weighted_try(unit_open_f64, entries)
 
 	## Randomly choose from a non-empty collection of items.
 	choice : a, List(a) -> Generator(a)
