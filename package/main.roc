@@ -1,5 +1,6 @@
 package
 	[
 		Random,
+		Xoshiro,
 	]
 	{}
