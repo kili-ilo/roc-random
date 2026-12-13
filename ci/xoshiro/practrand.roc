@@ -1,6 +1,8 @@
 ## Streams raw generator output to stdout for PractRand's RNG_test.
 ##
 ## ```
+## ci/xoshiro/run_practrand.sh xoshiro 42 256GB   # does all of the below
+##
 ## roc build ci/xoshiro/practrand.roc --output=practrand-stream
 ## ./practrand-stream xoshiro 42 | RNG_test stdin64 -tlmax 256GB
 ## ./practrand-stream interleaved 0 | RNG_test stdin64 -tlmax 64GB

@@ -1,0 +1,13 @@
+RNG_test using PractRand version 0.95
+RNG = RNG_stdin32, seed = unknown
+test set = core, folding = standard (32 bit)
+
+rng=RNG_stdin32, seed=unknown
+length= 1 gigabyte (2^30 bytes), time= 3.7 seconds
+  Test Name                         Raw       Processed     Evaluation
+  FPF-14+6/16:(0,14-0)              R=  -7.1  p =1-3.3e-6   unusual          
+  FPF-14+6/16:(1,14-0)              R=  -6.9  p =1-5.1e-6   unusual          
+  FPF-14+6/16:(2,14-0)              R=  -8.2  p =1-2.9e-7   mildly suspicious
+  FPF-14+6/16:all                   R= -14.5  p =1-9.1e-14    FAIL           
+  ...and 190 test result(s) without anomalies
+

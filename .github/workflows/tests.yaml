@@ -28,6 +28,7 @@ jobs:
 
   # Checks the Xoshiro module against Vigna's C reference implementation and
   # Rust's rand_xoshiro, and that the PractRand and benchmark apps still build.
+  # PractRand itself is run locally: see ci/xoshiro/README.md.
   xoshiro-reference:
     runs-on: ubuntu-26.04
     steps:
