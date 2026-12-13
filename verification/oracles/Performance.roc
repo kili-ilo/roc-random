@@ -11,9 +11,19 @@ Performance :: [].{
 		random_f64_workload,
 		random_shuffle_workload,
 		random_pcg_u64_workload,
+		random_philox_u64_workload,
 		advanced_xoshiro_u64_workload,
 		advanced_pcg_u32_workload,
+		advanced_philox_u64_workload,
 		random_init_streams_workload,
+		random_normal_workload,
+		random_exponential_workload,
+		random_triangular_workload,
+		random_gamma_workload,
+		random_poisson_workload,
+		random_binomial_workload,
+		random_quantiles_workload,
+		choice_weighted_by_categories_workload,
 		random_bool_scenario,
 		advanced_xoshiro_bool_scenario,
 		random_next_stream_scenario,
@@ -68,6 +78,15 @@ random_pcg_u64_workload = Bench.workload({
 	max_growth: Linear,
 })
 
+random_philox_u64_workload : Target
+random_philox_u64_workload = Bench.workload({
+	name: "random-u64-list-philox",
+	cases: [250, 500, 1000, 2000, 4000],
+	setup: |n| n,
+	run: |n| Random.step(Random.init({ seed: 42, algorithm: Philox }), Random.list(Random.u64, n)).value,
+	max_growth: Linear,
+})
+
 advanced_xoshiro_u64_workload : Target
 advanced_xoshiro_u64_workload = Bench.workload({
 	name: "advanced-xoshiro-u64-list",
@@ -86,6 +105,15 @@ advanced_pcg_u32_workload = Bench.workload({
 	max_growth: Linear,
 })
 
+advanced_philox_u64_workload : Target
+advanced_philox_u64_workload = Bench.workload({
+	name: "advanced-philox-u64-list",
+	cases: [250, 500, 1000, 2000, 4000],
+	setup: |n| n,
+	run: |n| Advanced.Philox.step(Advanced.Philox.seed(42), Advanced.Philox.list(Advanced.Philox.u64, n)).value,
+	max_growth: Linear,
+})
+
 random_init_streams_workload : Target
 random_init_streams_workload = Bench.workload({
 	name: "random-init-independent-streams",
@@ -99,6 +127,117 @@ random_init_streams_workload = Bench.workload({
 		}
 		$acc
 	},
+	max_growth: Linear,
+})
+
+# Non-uniform distribution and weighted-choice scaling workloads ---------------
+
+unwrap_bench_gen : Try(Random.Generator(a), _) -> Random.Generator(a)
+unwrap_bench_gen = |res|
+	match res {
+		Ok(gen) => gen
+		Err(_) => crash "Performance: invalid benchmark distribution config"
+	}
+
+random_normal_workload : Target
+random_normal_workload = Bench.workload({
+	name: "random-normal-list",
+	cases: [200, 400, 800, 1600],
+	setup: |n| { n, gen: unwrap_bench_gen(Random.normal({ mean: 10.0, std_dev: 2.0 })) },
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+random_exponential_workload : Target
+random_exponential_workload = Bench.workload({
+	name: "random-exponential-list",
+	cases: [250, 500, 1000, 2000, 4000],
+	setup: |n| { n, gen: unwrap_bench_gen(Random.exponential({ rate: 1.5 })) },
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+random_triangular_workload : Target
+random_triangular_workload = Bench.workload({
+	name: "random-triangular-list",
+	cases: [200, 400, 800, 1600],
+	setup: |n| { n, gen: unwrap_bench_gen(Random.triangular({ lo: 0.0, hi: 10.0, mode: 3.0 })) },
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+random_gamma_workload : Target
+random_gamma_workload = Bench.workload({
+	name: "random-gamma-list",
+	cases: [200, 400, 800, 1600],
+	setup: |n| { n, gen: unwrap_bench_gen(Random.gamma({ shape: 2.5, scale: 1.5 })) },
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+random_poisson_workload : Target
+random_poisson_workload = Bench.workload({
+	name: "random-poisson-list",
+	cases: [250, 500, 1000, 2000, 4000],
+	setup: |n| { n, gen: unwrap_bench_gen(Random.poisson({ lambda: 12.0 })) },
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+random_binomial_workload : Target
+random_binomial_workload = Bench.workload({
+	name: "random-binomial-list",
+	cases: [200, 400, 800, 1600],
+	setup: |n| { n, gen: unwrap_bench_gen(Random.binomial({ trials: 30, probability: 0.4 })) },
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+random_quantiles_workload : Target
+random_quantiles_workload = Bench.workload({
+	name: "random-quantiles-list",
+	cases: [200, 400, 800, 1600],
+	setup: |n| {
+		knots = [
+			{ p: 0.1, value: 1.0 },
+			{ p: 0.25, value: 2.0 },
+			{ p: 0.5, value: 4.0 },
+			{ p: 0.75, value: 8.0 },
+			{ p: 0.9, value: 14.0 },
+		]
+		{ n, gen: unwrap_bench_gen(Random.quantiles({ knots, tails: Exponential })) }
+	},
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+choice_weighted_by_categories_workload : Target
+choice_weighted_by_categories_workload = Bench.workload({
+	name: "choice-weighted-by-categories",
+	cases: [16, 64, 256, 1024, 4096],
+	setup: |k| {
+		var $rest = List.with_capacity(if (k > 1) k - 1 else 0)
+		for i in 1.U64..<k {
+			$rest = $rest.append((i, (i % 7 + 1).to_f64()))
+		}
+		{ first: (0.U64, 1.0), rest: $rest, count: k }
+	},
+	run: |{ first, rest, .. }| {
+		gen = Random.choice_weighted(first, rest)
+		Random.step(Random.init({ seed: 42 }), Random.list(gen, 500)).value
+	},
+	measure: Bench.input(
+		|{ count, .. }| {
+			count
+		},
+	),
 	max_growth: Linear,
 })
 

@@ -16,7 +16,7 @@ Correctness :: [].{
 	]
 }
 
-# 1. Bounded integer invariants across all 8 integer types and both algorithms --
+# 1. Bounded integer invariants across all 8 integer types and all algorithms -
 
 BoundedInput : {
 	seed : U64,
@@ -80,7 +80,7 @@ check_bounded_pair = |state, a, b, make_gen, label| {
 
 check_bounded_integers : BoundedInput -> Fuzz.Outcome
 check_bounded_integers = |input| {
-	for algorithm in [Xoshiro, Pcg] {
+	for algorithm in [Xoshiro, Pcg, Philox] {
 		state = Random.init({ seed: input.seed, algorithm })
 
 		check_bounded_pair(state, input.a_u8, input.b_u8, Random.bounded_u8, "bounded_u8")
@@ -187,7 +187,7 @@ check_float_bounds = |input| {
 	(lo32, hi32) = if (raw_a32 < raw_b32) (raw_a32, raw_b32) else (raw_b32, raw_a32)
 	(lo64, hi64) = if (raw_a64 < raw_b64) (raw_a64, raw_b64) else (raw_b64, raw_a64)
 
-	for algorithm in [Xoshiro, Pcg] {
+	for algorithm in [Xoshiro, Pcg, Philox] {
 		var $state = Random.init({ seed: input.seed, algorithm })
 
 		for _ in 0.U64..<8 {
@@ -279,7 +279,7 @@ check_shuffle! : ShuffleInput => Fuzz.Outcome
 check_shuffle! = |input| {
 	expected_sorted = sort_u8(input.items)
 
-	for algorithm in [Xoshiro, Pcg] {
+	for algorithm in [Xoshiro, Pcg, Philox] {
 		state = Random.init({ seed: input.seed, algorithm })
 
 		Star.expect_no_leaks!(
@@ -329,7 +329,7 @@ combinator_input_gen = {
 
 check_combinators : CombinatorInput -> Fuzz.Outcome
 check_combinators = |input| {
-	for algorithm in [Xoshiro, Pcg] {
+	for algorithm in [Xoshiro, Pcg, Philox] {
 		state = Random.init({ seed: input.seed, algorithm })
 
 		# static leaves state unchanged
@@ -424,7 +424,7 @@ check_choice = |input| {
 	all_items = [input.first].concat(input.rest)
 	allowed = Set.from_list(all_items)
 
-	for algorithm in [Xoshiro, Pcg] {
+	for algorithm in [Xoshiro, Pcg, Philox] {
 		state = Random.init({ seed: input.seed, algorithm })
 
 		# choice & choice_try agree and always pick a member
@@ -524,24 +524,62 @@ check_parity_and_allocs! = |input| {
 		crash "Random Pcg f64 disagreed with Advanced.Pcg"
 	}
 
-	# next_stream always advances to a distinct state for both algorithms
+	# Philox front door matches Advanced.Philox bit for bit when stream == 0
+	r_ph = Random.init({ seed: input.seed, algorithm: Philox })
+	a_ph = Advanced.Philox.seed(input.seed)
+
+	if Random.step(r_ph, Random.u64).value != Advanced.Philox.step(a_ph, Advanced.Philox.u64).value {
+		crash "Random Philox u64 disagreed with Advanced.Philox"
+	}
+	if Random.step(r_ph, Random.u32).value != Advanced.Philox.step(a_ph, Advanced.Philox.u32).value {
+		crash "Random Philox u32 disagreed with Advanced.Philox"
+	}
+	if Random.step(r_ph, Random.bool).value != Advanced.Philox.step(a_ph, Advanced.Philox.bool).value {
+		crash "Random Philox bool disagreed with Advanced.Philox"
+	}
+	if Random.step(r_ph, Random.bounded_u64(1, 1000)).value != Advanced.Philox.step(a_ph, Advanced.Philox.bounded_u64(1, 1000)).value {
+		crash "Random Philox bounded_u64 disagreed with Advanced.Philox"
+	}
+	if F64.to_bits(Random.step(r_ph, Random.f64(0.0, 1.0)).value) != F64.to_bits(Advanced.Philox.step(a_ph, Advanced.Philox.f64(0.0, 1.0)).value) {
+		crash "Random Philox f64 disagreed with Advanced.Philox"
+	}
+
+	# next_stream always advances to a distinct state for all three algorithms
 	if r_x.next_stream() == r_x {
 		crash "Xoshiro next_stream returned identical state"
 	}
 	if r_p.next_stream() == r_p {
 		crash "Pcg next_stream returned identical state"
 	}
+	if r_ph.next_stream() == r_ph {
+		crash "Philox next_stream returned identical state"
+	}
 
-	# Non-zero stream initializes cleanly in O(1) without heap allocation
+	# Non-zero stream initializes cleanly in O(1) without heap allocation across all algorithms
 	nonzero_stream = if (input.stream == 0) 1 else input.stream
+	if Random.init({ seed: input.seed, algorithm: Philox, stream: nonzero_stream }) != Random.from_philox(Advanced.Philox.seed_stream(input.seed, nonzero_stream)) {
+		crash "Random Philox stream init disagreed with Advanced.Philox.seed_stream"
+	}
+
 	_ = Star.expect_allocs_at_most!(
 		0,
 		|| {
-			st = Random.init({ seed: input.seed, stream: nonzero_stream })
-			g1 = Random.step(st, Random.u64)
-			g2 = Random.next(g1, Random.u32)
-			g3 = Random.next(g2, Random.bool)
-			g3.value
+			st_x = Random.init({ seed: input.seed, stream: nonzero_stream })
+			gx1 = Random.step(st_x, Random.u64)
+			gx2 = Random.next(gx1, Random.u32)
+			gx3 = Random.next(gx2, Random.bool)
+
+			st_p = Random.init({ seed: input.seed, algorithm: Pcg, stream: nonzero_stream })
+			gp1 = Random.step(st_p, Random.u64)
+			gp2 = Random.next(gp1, Random.u32)
+			gp3 = Random.next(gp2, Random.bool)
+
+			st_ph = Random.init({ seed: input.seed, algorithm: Philox, stream: nonzero_stream })
+			gph1 = Random.step(st_ph, Random.u64)
+			gph2 = Random.next(gph1, Random.u32)
+			gph3 = Random.next(gph2, Random.bool)
+
+			gx3.value and gp3.value and gph3.value
 		},
 	)
 

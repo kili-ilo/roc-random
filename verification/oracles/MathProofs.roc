@@ -7,6 +7,8 @@ MathProofs :: [].{
 	all = [
 		bounded_u32_offset_safety_target,
 		rejection_threshold_unbiased_target,
+		unit_open_complement_symmetry_target,
+		binary_search_midpoint_safe_target,
 	]
 }
 
@@ -56,3 +58,54 @@ rejection_threshold_unbiased_target = Solve.prove_when_target({
 		])
 	},
 })
+
+## For all 2^64 inputs, the top-52-bit extraction used by `unit_open_f64`
+## satisfies exact bitwise-complement symmetry and stays strictly below 2^52.
+unit_open_complement_symmetry_target : Target
+unit_open_complement_symmetry_target = Solve.prove_target({
+	name: "proof-unit-open-complement-symmetry",
+	vars: Solve.u64,
+	claim: |raw| {
+		mask52 = Solve.Uint.of_width(0x000F_FFFF_FFFF_FFFF, 64)
+		two_pow_52 = Solve.Uint.of_width(0x0010_0000_0000_0000, 64)
+		top = raw.shr_wrap(12)
+		comp_top = raw.bitwise_not().shr_wrap(12)
+		Solve.all([
+			comp_top.eq(top.bitwise_xor(mask52)),
+			top.lt(two_pow_52),
+		])
+	},
+})
+
+## For all 32-bit indices `lo < hi`, the binary-search midpoint
+## `lo + (hi - lo) // 2` never overflows and satisfies `lo <= mid < hi`.
+binary_search_midpoint_safe_target : Target
+binary_search_midpoint_safe_target = Solve.prove_when_target({
+	name: "proof-binary-search-midpoint-safe",
+	vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
+	given: |{ lo, hi }| lo.lt(hi),
+	claim: |{ lo, hi }| {
+		half = hi.minus_wrap(lo).shr_wrap(1)
+		mid = lo.plus_wrap(half)
+		Solve.all([
+			lo.plus_overflows(half).not(),
+			lo.lte(mid),
+			mid.lt(hi),
+		])
+	},
+})
+
+## Direct bitvector proof check under `roc test`.
+expect Solve.prove(
+	Solve.u64,
+	|raw| {
+		mask52 = Solve.Uint.of_width(0x000F_FFFF_FFFF_FFFF, 64)
+		two_pow_52 = Solve.Uint.of_width(0x0010_0000_0000_0000, 64)
+		top = raw.shr_wrap(12)
+		comp_top = raw.bitwise_not().shr_wrap(12)
+		Solve.all([
+			comp_top.eq(top.bitwise_xor(mask52)),
+			top.lt(two_pow_52),
+		])
+	},
+) == Ok(Proved)

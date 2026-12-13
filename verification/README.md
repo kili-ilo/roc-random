@@ -4,7 +4,7 @@ This directory holds verification tooling that sits outside `package/` (so the p
 
 ## Layout
 
-- [`oracles/`](oracles/README.md): [`roc-star`](https://github.com/lukewilliamboswell/roc-star) suite (`Fuzz`, `Model`, `Solve`, `Bench`), split into shared cross-algorithm modules (`Correctness.roc`, `MathProofs.roc`, `Performance.roc`) and per-algorithm modules (`Xoshiro.roc`, `Pcg.roc`).
+- [`oracles/`](oracles/README.md): [`roc-star`](https://github.com/lukewilliamboswell/roc-star) suite (`Fuzz`, `Model`, `Solve`, `Bench`), split into shared modules (`Correctness.roc`, `Distributions.roc`, `Math.roc`, `MathProofs.roc`, `Performance.roc`) and per-algorithm modules (`Xoshiro.roc`, `Pcg.roc`, `Philox.roc`).
 - [`xoshiro/`](xoshiro/README.md): External C/Rust reference checks (`reference.c`, `rand_xoshiro`) and PractRand 0.95 test harness and logs for `Advanced.Xoshiro`.
 
 ## Adding a new algorithm
