@@ -1,19 +1,19 @@
 ## Streams raw generator output to stdout for PractRand's RNG_test.
 ##
 ## ```
-## ci/xoshiro/run_practrand.sh xoshiro 42 256GB   # does all of the below
+## verification/xoshiro/run_practrand.sh xoshiro 42 256GB   # does all of the below
 ##
-## roc build ci/xoshiro/practrand.roc --output=practrand-stream
+## roc build verification/xoshiro/practrand.roc --output=practrand-stream
 ## ./practrand-stream xoshiro 42 | RNG_test stdin64 -tlmax 256GB
 ## ./practrand-stream interleaved 0 | RNG_test stdin64 -tlmax 64GB
 ## ./practrand-stream pcg 42 | RNG_test stdin32 -tlmax 64GB
 ## ```
 ##
 ## Modes:
-## - `xoshiro SEED`: one `Xoshiro.seed(SEED)` stream, 64-bit words.
+## - `xoshiro SEED`: one `Advanced.Xoshiro.seed(SEED)` stream, 64-bit words.
 ## - `interleaved FIRST`: eight streams seeded FIRST..FIRST+7, one word from each
 ##   in turn. This checks that nearby seeds give unrelated streams.
-## - `pcg SEED`: `Random.seed(SEED)` (PCG), 32-bit words, for comparison.
+## - `pcg SEED`: `Advanced.Pcg.seed(SEED)`, 32-bit words, for comparison.
 ##
 ## Words are written little-endian. Runs until stdout is closed.
 app [main!] {
@@ -23,8 +23,8 @@ app [main!] {
 
 import pf.OsStr
 import pf.Stdout
-import rand.Random
-import rand.Xoshiro
+import rand.Advanced.Pcg
+import rand.Advanced.Xoshiro
 
 # 64 KiB per write
 words_per_chunk : U64
@@ -75,12 +75,12 @@ interleaved_chunk = |states| {
 	($bytes, $states)
 }
 
-pcg_chunk : Random.State -> (List(U8), Random.State)
+pcg_chunk : Pcg.State -> (List(U8), Pcg.State)
 pcg_chunk = |state| {
 	var $state = state
 	var $bytes = List.with_capacity(words_per_chunk * 8)
 	for _ in 0..<(words_per_chunk * 2) {
-		{ value, state: $state } = Random.u32($state)
+		{ value, state: $state } = Pcg.u32($state)
 		$bytes = push_u32($bytes, value)
 	}
 	($bytes, $state)
@@ -118,7 +118,7 @@ main! = |args| {
 			}
 		}
 		"pcg" => {
-			var $state = Random.seed(seed.to_u32_wrap())
+			var $state = Pcg.seed(seed.to_u32_wrap())
 			while True {
 				(bytes, next_state) = pcg_chunk($state)
 				$state = next_state

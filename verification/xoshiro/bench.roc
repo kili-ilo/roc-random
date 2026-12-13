@@ -1,11 +1,12 @@
-## Compares the speed of `Xoshiro` and `Random` (PCG) generators.
+## Compares the speed of `Advanced.Xoshiro` and `Advanced.Pcg` generators.
 ##
 ## ```
-## roc build ci/xoshiro/bench.roc --output=bench && ./bench
+## roc build verification/xoshiro/bench.roc --output=bench && ./bench
 ## ```
 ##
 ## Each row draws 10 million values in a loop and reports nanoseconds per
 ## value. Numbers vary by machine; compare the two columns, not absolute values.
+## For complexity-checked benchmarks and allocation profiling, see `verification/oracles/`.
 app [main!] {
 	pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	rand: "../../package/main.roc",
@@ -14,8 +15,8 @@ app [main!] {
 import pf.Monotonic
 import pf.OsStr
 import pf.Stdout
-import rand.Random
-import rand.Xoshiro
+import rand.Advanced.Pcg
+import rand.Advanced.Xoshiro
 
 draws : U64
 draws = 10_000_000
@@ -58,16 +59,16 @@ main! = |args| {
 	# Seed from a runtime value so the compiler can't precompute anything.
 	seed_num = args.len()
 	x = Xoshiro.seed(seed_num)
-	p = Random.seed(seed_num.to_u32_wrap())
+	p = Pcg.seed(seed_num.to_u32_wrap())
 
 	Stdout.line!("ns per value, ${draws.to_str()} draws each:\n")?
-	Stdout.line!("| generator | Xoshiro | Random (PCG) | (checksum) |")?
+	Stdout.line!("| generator | Advanced.Xoshiro | Advanced.Pcg | (checksum) |")?
 	Stdout.line!("| --- | ---: | ---: | --- |")?
-	row!("u32", |_| run(Xoshiro.u32, x, U32.to_u64), |_| run(Random.u32, p, U32.to_u64))?
-	row!("u64", |_| run(Xoshiro.u64, x, |v| v), |_| run(Random.u64, p, |v| v))?
-	row!("bounded_u32(1, 6)", |_| run(Xoshiro.bounded_u32(1, 6), x, U32.to_u64), |_| run(Random.bounded_u32(1, 6), p, U32.to_u64))?
-	row!("bounded_u64(0, 10^12)", |_| run(Xoshiro.bounded_u64(0, 1_000_000_000_000), x, |v| v), |_| run(Random.bounded_u64(0, 1_000_000_000_000), p, |v| v))?
-	row!("f64(0, 1)", |_| run(Xoshiro.f64(0, 1), x, f64_bits), |_| run(Random.f64(0, 1), p, f64_bits))?
-	row!("bool", |_| run(Xoshiro.bool, x, |b| if (b) 1 else 0), |_| run(Random.bool, p, |b| if (b) 1 else 0))?
+	row!("u32", |_| run(Xoshiro.u32, x, U32.to_u64), |_| run(Pcg.u32, p, U32.to_u64))?
+	row!("u64", |_| run(Xoshiro.u64, x, |v| v), |_| run(Pcg.u64, p, |v| v))?
+	row!("bounded_u32(1, 6)", |_| run(Xoshiro.bounded_u32(1, 6), x, U32.to_u64), |_| run(Pcg.bounded_u32(1, 6), p, U32.to_u64))?
+	row!("bounded_u64(0, 10^12)", |_| run(Xoshiro.bounded_u64(0, 1_000_000_000_000), x, |v| v), |_| run(Pcg.bounded_u64(0, 1_000_000_000_000), p, |v| v))?
+	row!("f64(0, 1)", |_| run(Xoshiro.f64(0, 1), x, f64_bits), |_| run(Pcg.f64(0, 1), p, f64_bits))?
+	row!("bool", |_| run(Xoshiro.bool, x, |b| if (b) 1 else 0), |_| run(Pcg.bool, p, |b| if (b) 1 else 0))?
 	Ok({})
 }

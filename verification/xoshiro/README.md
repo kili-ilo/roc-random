@@ -1,13 +1,13 @@
 # Evidence for the `Xoshiro` generator
 
-This folder holds the tools that check `package/Xoshiro.roc`, and their results.
+This folder holds the external reference-comparison and PractRand verification tools for `Advanced.Xoshiro` (`package/Xoshiro.roc`), and their results. These live outside `ci/` and are run locally on demand; known-answer vectors are embedded directly in `package/Xoshiro.roc` and run under `roc test package/main.roc`.
 
 | File | What it does |
 | --- | --- |
 | `reference.c` | Vigna's reference xoshiro256++ and SplitMix64 C code (public domain), plus the derived generators, printing known-answer vectors. |
 | `rust-reference/` | The same raw vectors from Rust's [`rand_xoshiro`](https://docs.rs/rand_xoshiro) 0.7.0. |
 | `kat.roc` | The same vectors from the Roc package. |
-| `check_reference.sh` | Builds and runs all three and diffs them. Runs in CI. |
+| `check_reference.sh` | Builds and runs all three and diffs them. Local reference verification. |
 | `practrand.roc` | Streams raw generator output to stdout for PractRand. |
 | `run_practrand.sh` | Builds PractRand and the stream app, then runs a test. Local only. |
 | `build_practrand.sh` | Downloads (checksum-pinned) and builds PractRand 0.95. |
@@ -17,9 +17,9 @@ This folder holds the tools that check `package/Xoshiro.roc`, and their results.
 ## Known-answer tests
 
 `package/Xoshiro.roc` has `expect`s with vectors from the reference
-implementations, so `roc test package/main.roc` checks them everywhere. In
-CI, the `xoshiro-reference` job in `.github/workflows/tests.yaml` also runs
-`check_reference.sh`, which regenerates the vectors live and checks that:
+implementations, so `roc test package/main.roc` checks them everywhere. You
+can also run `check_reference.sh` locally to regenerate the vectors live and
+verify that:
 
 1. The Roc output matches the C reference for seeding, raw `u64` and `u32`,
    `jump`, `long_jump`, bounded ints (including a range that rejects about
@@ -31,7 +31,7 @@ CI, the `xoshiro-reference` job in `.github/workflows/tests.yaml` also runs
 Run it locally (needs a C compiler; the Rust step is skipped without cargo):
 
 ```sh
-ci/xoshiro/check_reference.sh
+verification/xoshiro/check_reference.sh
 ```
 
 ## PractRand
@@ -57,20 +57,20 @@ Full logs are in `results/`.
 You need `roc`, `curl`, `unzip`, and a C++ compiler. From the repository root:
 
 ```sh
-ci/xoshiro/run_practrand.sh                       # xoshiro, seed 42, 64 GB
-ci/xoshiro/run_practrand.sh xoshiro 42 256GB      # the run above (about 15 minutes on 4 cores)
-ci/xoshiro/run_practrand.sh interleaved 0 64GB
-ci/xoshiro/run_practrand.sh pcg 42 4GB
+verification/xoshiro/run_practrand.sh                       # xoshiro, seed 42, 64 GB
+verification/xoshiro/run_practrand.sh xoshiro 42 256GB      # the run above (about 15 minutes on 4 cores)
+verification/xoshiro/run_practrand.sh interleaved 0 64GB
+verification/xoshiro/run_practrand.sh pcg 42 4GB
 ```
 
-From nushell, prefix with `bash` (`bash ci/xoshiro/run_practrand.sh`). The
+From nushell, prefix with `bash` (`bash verification/xoshiro/run_practrand.sh`). The
 first run downloads and builds PractRand into `.roc-random-tmp/practrand/`,
 and each report is saved there too.
 
 ## Benchmarks
 
 ```sh
-roc build ci/xoshiro/bench.roc --output=bench && ./bench
+roc build verification/xoshiro/bench.roc --output=bench && ./bench
 ```
 
 Nanoseconds per value, 10 million draws each, Roc 0.1.0-RC1 (`--opt=speed`),

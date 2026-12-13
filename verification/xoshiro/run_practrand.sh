@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Runs PractRand on this package's Roc output, on your own machine.
 #
-# Usage: ci/xoshiro/run_practrand.sh [MODE] [SEED] [LENGTH]
+# Usage: verification/xoshiro/run_practrand.sh [MODE] [SEED] [LENGTH]
 #   MODE    xoshiro (default), interleaved (seeds SEED..SEED+7), or pcg
 #   SEED    default 42
 #   LENGTH  bytes to test, as PractRand's -tlmax (default 64GB)
 #
 # Downloads and builds PractRand into .roc-random-tmp/practrand the first time
-# (needs curl, unzip, and a C++ compiler), builds ci/xoshiro/practrand.roc with
+# (needs curl, unzip, and a C++ compiler), builds verification/xoshiro/practrand.roc with
 # the `roc` on your PATH (or $ROC), and prints PractRand's report. Results go to
 # .roc-random-tmp/practrand/MODE-SEED-LENGTH.txt as well.
 set -euo pipefail
@@ -30,10 +30,10 @@ case "$mode" in
 esac
 
 if [ ! -x "$work/RNG_test" ]; then
-    "$root/ci/xoshiro/build_practrand.sh" "$work"
+    "$root/verification/xoshiro/build_practrand.sh" "$work"
 fi
 
-"$ROC_BIN" build "$root/ci/xoshiro/practrand.roc" --output="$work/practrand-stream"
+"$ROC_BIN" build "$root/verification/xoshiro/practrand.roc" --output="$work/practrand-stream"
 
 log="$work/$mode-$seed-$length.txt"
 echo "Testing $mode (seed $seed) up to $length; writing $log"

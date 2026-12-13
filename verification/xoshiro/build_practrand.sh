@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Downloads and builds PractRand's RNG_test into the given directory.
-# Usage: ci/xoshiro/build_practrand.sh DIR   (then run DIR/RNG_test)
+# Usage: verification/xoshiro/build_practrand.sh DIR   (then run DIR/RNG_test)
 # run_practrand.sh calls this for you.
 set -euo pipefail
 

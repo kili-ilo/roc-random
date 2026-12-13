@@ -1,10 +1,9 @@
 app [main!] { rand: "../../package/main.roc" }
 
-import rand.Xoshiro
+import rand.Advanced.Xoshiro
 
 # Prints the same lines as reference.c (except the one built from a raw state,
-# which is covered by the `Xoshiro` module's own tests), so
-# check_reference.sh can diff them.
+# which is covered by `package/Xoshiro.roc`'s own tests), so check_reference.sh can diff them.
 
 line : Str, Xoshiro.Generator(a), Xoshiro.State, U64, (a -> Str) -> Str
 line = |name, generator, state, count, to_str| {
