@@ -4,6 +4,10 @@
 ##
 ## PCG is a family of simple fast space-efficient statistically good algorithms for random number generation.
 ##
+## This module uses a 32-bit PCG, so one stream repeats after 2^32 values. For a
+## much longer period and native 64-bit output, the `Xoshiro` module offers the
+## same API backed by xoshiro256++.
+##
 
 Random := [].{
 
