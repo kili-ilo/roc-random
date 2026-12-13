@@ -14,7 +14,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Building C reference..."
-"$CC_BIN" -O2 -Wall -Werror -o "$tmp/reference" "$here/reference.c"
+# No FMA contraction: Roc rounds `lo + width * ratio` twice, and so must C.
+"$CC_BIN" -O2 -ffp-contract=off -Wall -Werror -o "$tmp/reference" "$here/reference.c"
 "$tmp/reference" > "$tmp/c.txt"
 
 echo "Running Roc known-answer app..."

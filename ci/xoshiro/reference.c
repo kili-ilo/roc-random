@@ -11,7 +11,9 @@
  * The derived generators (bounded ints, floats, bool) are written to the same
  * specification as package/Xoshiro.roc, independently of it.
  *
- * Build and run: cc -O2 -o reference reference.c && ./reference
+ * Build and run: cc -O2 -ffp-contract=off -o reference reference.c && ./reference
+ * (-ffp-contract=off stops the compiler fusing `lo + width * ratio` into one
+ * FMA, which rounds differently from Roc.)
  * The output format matches kat.roc, so the two can be diffed line by line
  * (check_reference.sh does that).
  */
