@@ -1,15 +1,17 @@
 app [main!] {
 	rand: "https://github.com/kili-ilo/roc-random/releases/download/0.9.3/HoULZB8QzktiNPYSe9myzy9JQzm1nMbjDPVWoA63QpVf.tar.zst",
-	roc: "0.1.0-RC1",
+	roc: "0.1.0",
 }
 
 import rand.Random
 
-stream_from_variant : U32 -> List(U32)
-stream_from_variant = |update_increment| {
+# Create independent streams from one seed using `stream` in `Random.init`,
+# or advance to a fresh stream via `state.next_stream()`.
+stream_numbers : U64 -> List(U32)
+stream_numbers = |stream_id| {
 	numbers = Random.list(Random.bounded_u32(0, 99), 4)
 
-	Random.step(Random.seed_variant(1234, update_increment), numbers).value
+	Random.step(Random.init({ seed: 1234, stream: stream_id }), numbers).value
 }
 
 numbers_to_str : List(U32) -> Str
@@ -17,20 +19,24 @@ numbers_to_str = |numbers|
 	Str.join_with(numbers.map(U32.to_str), ", ")
 
 main! = |_args| {
-	default_stream = stream_from_variant(2_891_336_453)
-	variant_a = stream_from_variant(1)
-	variant_b = stream_from_variant(3)
+	default_stream = stream_numbers(0)
+	stream_a = stream_numbers(1)
+	stream_b = stream_numbers(2)
+	jumped = Random.step(Random.init({ seed: 1234 }).next_stream(), Random.list(Random.bounded_u32(0, 99), 4)).value
 
-	echo!("Default: ${numbers_to_str(default_stream)}\n")
-	echo!("Variant A: ${numbers_to_str(variant_a)}\n")
-	echo!("Variant B: ${numbers_to_str(variant_b)}\n")
+	echo!("Stream 0: ${numbers_to_str(default_stream)}\n")
+	echo!("Stream 1: ${numbers_to_str(stream_a)}\n")
+	echo!("Stream 2: ${numbers_to_str(stream_b)}\n")
+	echo!("Next stream: ${numbers_to_str(jumped)}\n")
 	Ok({})
 }
 
 expect {
-	default_stream = stream_from_variant(2_891_336_453)
-	variant_a = stream_from_variant(1)
-	variant_b = stream_from_variant(3)
+	default_stream = stream_numbers(0)
+	stream_a = stream_numbers(1)
+	stream_b = stream_numbers(2)
 
-	default_stream == [39, 32, 79, 9] and variant_a == [19, 17, 87, 34] and variant_b == [49, 31, 72, 62]
+	default_stream == [75, 42, 95, 0]
+		and stream_a == [39, 77, 73, 63]
+		and stream_b == [63, 47, 87, 93]
 }
