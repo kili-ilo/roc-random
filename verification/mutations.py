@@ -13,6 +13,9 @@ ROC = os.environ.get("ROC", "roc")
 MUTATIONS = [
     ("Random", "if (mixed == seed)", "if (mixed == seed and stream == 0)"),
     ("Random", "group = stream.shr_zf_wrap(31)", "group = stream.shr_zf_wrap(32)"),
+    ("Random", "phase.bitwise_xor(offset.times_wrap(0x9e37_79b9))", "phase"),
+    ("Random", "Core.choice_weighted_with(first, rest, half_open_f64, below_u64)",
+     "Core.choice_weighted_with(first, rest, half_open_f64, |n| if (n == 1) Random.static(0) else below_u64(n))"),
     ("Core", "rescale = !$total_weight.is_finite()", "rescale = False"),
     ("Core", "Err(NegativeWeight(index))", "Err(NegativeWeight(0))"),
     ("Core", "Err(NaNWeight(index))", "Err(NegativeWeight(index))"),
@@ -23,6 +26,8 @@ MUTATIONS = [
 # Restore specific numerical failure mechanisms. These run the small Roc
 # properties only. No SciPy data, external references or campaigns are needed.
 ORACLE_MUTATIONS = [
+    ("Distributions", "1.0 - e / (1.0 + e)", "1.0 / (1.0 + e)"),
+    ("Distributions", "if (dispersion == 0.0) Poisson(mean)", "if (dispersion < 1e-9) Poisson(mean)"),
     ("Distributions", "var $right = ups_len", "var $right = 0.U64"),
     ("Distributions", "count_tail_eps = 1e-26", "count_tail_eps = 1e-20"),
     ("Distributions", "0.0 - Math.expm1((Math.ln(q) ?? -(F64.infinity)) / beta_param)",

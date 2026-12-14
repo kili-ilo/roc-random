@@ -651,7 +651,7 @@ check_parity_and_allocs! = |input| {
 	}
 
 	# Exercise related stream IDs, including the zero branch, all high bits,
-	# and the independent PCG state domain (63 bits, 31 variant bits).
+	# and the PCG state domain (63 bits, 31 variant bits).
 	for algorithm in [Xoshiro, Pcg, Philox] {
 		limit = match algorithm {
 			Pcg => 0x7fff_ffff_ffff_ffff.U64
@@ -666,6 +666,21 @@ check_parity_and_allocs! = |input| {
 				crash "${Str.inspect(algorithm)} stream collision: ${stream.to_str()}, ${other.to_str()}"
 			}
 		}
+	}
+	# Distinct states alone missed streams sharing the high half of
+	# every u64. Within a group, PCG must separate both aligned words.
+	delta = input.seed.bitwise_and(0x7fff_ffff)
+	other_stream = input.stream.bitwise_xor(if (delta == 0) 0x4000_0000 else delta)
+	var $left = Random.init({ seed: input.seed, algorithm: Pcg, stream: input.stream })
+	var $right = Random.init({ seed: input.seed, algorithm: Pcg, stream: other_stream })
+	for _ in 0..<8 {
+		a = Random.u32($left)
+		b = Random.u32($right)
+		if a.value == b.value {
+			crash "PCG streams shared an aligned word"
+		}
+		$left = a.state
+		$right = b.state
 	}
 	ph = Random.init({ seed: input.seed, algorithm: Philox, stream: input.stream })
 	if ph.next_stream() != Random.init({ seed: input.seed, algorithm: Philox, stream: input.stream.plus_wrap(1) }) {

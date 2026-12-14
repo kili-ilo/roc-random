@@ -1061,6 +1061,18 @@ expect {
 	)
 }
 
+## With every uniform fixed at 1/2, each accepted normal proposal is zero.
+## The first ratio uses Gamma draws 2 - 1/3 and (1 + 1/52 - 1/3) * 2^-52.
+## The second uses 2^53 and ln(2). Both ratios are between half and one
+## binary64 step below one. Changing the boost to 2^-53 rounds back to one.
+expect {
+	half = |s| { value: 0.5, state: s }
+	log_space = Random.Advanced.Distributions.beta(half, { alpha: 2.0, beta: 1.0 / 52.0 })?
+	direct = Random.Advanced.Distributions.beta(half, { alpha: 9007199254740992.0, beta: 1.0 })?
+	endpoint = Random.Advanced.Distributions.beta(half, { alpha: 2.0, beta: 1.0 / 53.0 })?
+	log_space({}).value == u_max_open and direct({}).value == u_max_open and endpoint({}).value == 1.0
+}
+
 # Intermediate overflow and underflow must not destroy representable answers.
 expect {
 	fixed = |u| { value: u, state: u }
@@ -1709,6 +1721,48 @@ expect {
 expect {
 	t = expect_ok(Random.Advanced.Distributions.poisson_table({ lambda: 1.0, min: U64.highest }), "last count")
 	t.len() == 1 and t.min_value() == U64.highest and t.max_value() == U64.highest and t.sample_u(0.5) == U64.highest
+}
+
+# Recover NB2 moments from the CDF, independent of the table recurrence.
+# Subtracting two lgamma values is inaccurate at these large shape parameters.
+expect {
+	for mean in [1e6, 1e8, 1e9] {
+		dispersion = 5e-10
+		t = expect_ok(Random.Advanced.Distributions.neg_bin_table({ mean, dispersion }), "small-dispersion NB2")
+		var $prev = 0.0
+		var $offset = 0.0
+		var $variance = 0.0
+		for n in t.min_value()..<(t.max_value() + 1) {
+			cdf = t.cdf_at(n)
+			if !(cdf >= $prev and cdf <= 1.0) {
+				crash "NB2 CDF out of order at ${n.to_str()}"
+			}
+			mass = cdf - $prev
+			d = n.to_f64() - mean
+			$offset = $offset + mass * d
+			$variance = $variance + mass * d * d
+			$prev = cdf
+		}
+		expected = mean + dispersion * mean * mean
+		if !($prev == 1.0 and abs_f64($offset) < 1e-6 and abs_f64($variance - expected) < 1e-10 * expected) {
+			crash "NB2 mean=${mean.to_str()} offset=${$offset.to_str()} variance=${$variance.to_str()} expected=${expected.to_str()}"
+		}
+	}
+	True
+}
+
+expect {
+	# On {0, 1}, P(0 | X <= 1) = (1 + a*m) / (1 + a*m + m).
+	# Here 1/a overflows in the first case and a*m in the second.
+	tiny = expect_ok(Random.Advanced.Distributions.neg_bin_table({ mean: 4.0, dispersion: F64.from_bits(1), max: 1 }), "NB2 tiny dispersion")
+	huge = expect_ok(Random.Advanced.Distributions.neg_bin_table({ mean: 1e308, dispersion: 2.0, max: 1 }), "NB2 huge mean")
+	abs_f64(tiny.cdf_at(0) - 0.2) < 1e-15 and abs_f64(huge.cdf_at(0) - 2.0 / 3.0) < 1e-15
+}
+
+expect {
+	# The Poisson limit fits within the table cap. The full NB2 law does not.
+	check_err(Random.Advanced.Distributions.neg_bin_table({ mean: 2e9, dispersion: 5e-10 }), |e| e == SupportTooWide, "NB2 width")
+	True
 }
 
 neg_bin_log_pmf : F64, F64 -> (U64 -> F64)

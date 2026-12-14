@@ -922,7 +922,8 @@ Distributions :: [].{
 	poisson = |open_f64, config| Ok(poisson_table(config)?.generator(open_f64))
 
 	## Compile a negative binomial count table. Set `dispersion` to zero
-	## for the Poisson limit.
+	## for the Poisson limit. With a large mean, even small positive dispersion
+	## can widen the table past `1_048_576` entries and give `Err(SupportTooWide)`.
 	##
 	## ```roc
 	## table = Distributions.neg_bin_table({ mean: 8.0, dispersion: 0.25 })?
@@ -936,7 +937,9 @@ Distributions :: [].{
 		if min > max {
 			return Err(EmptySupport)
 		}
-		family = if (dispersion < 1e-9) Poisson(mean) else NegBin(mean, dispersion)
+		# The variance multiplier is 1 + dispersion * mean. Even a tiny
+		# positive dispersion can matter when the mean is large.
+		family = if (dispersion == 0.0) Poisson(mean) else NegBin(mean, dispersion)
 		if mean >= two_pow_64 and max == U64.highest {
 			return Err(SupportTooWide)
 		}
@@ -946,7 +949,7 @@ Distributions :: [].{
 	## Count events when the variance can exceed the mean.
 	## In the NB2 model, variance is `mean + dispersion * mean^2`.
 	## The mean must be positive and dispersion non-negative.
-	## Dispersion below `1e-9` gives a Poisson distribution with the same mean.
+	## Zero dispersion gives a Poisson distribution with the same mean.
 	##
 	## ```roc
 	## arrivals = Distributions.neg_bin(
@@ -1760,9 +1763,12 @@ draw_beta_ge1 = |open_f64, state, alpha, d1, c1, beta_param, d2, c2| {
 		} else {
 			draw_gamma_ge1(open_f64, state2, d2, c2)
 		}
+	# Very large shapes can overflow the sum. Divide the smaller draw
+	# first so a sum rounded to g1 does not force the result to one.
 	sum = g1 + g2
-	# Equal, very large shapes give two finite draws whose sum can overflow.
-	value = if (sum.is_finite()) g1 / sum else (0.5 * g1) / (0.5 * g1 + 0.5 * g2)
+	small = min_f64(g1, g2)
+	fraction = if (sum.is_finite()) small / sum else (0.5 * small) / (0.5 * g1 + 0.5 * g2)
+	value = if (g1 > g2) 1.0 - fraction else fraction
 	{ value, state: state3 }
 }
 
@@ -1809,7 +1815,10 @@ beta_unit_gen = |open_f64, alpha, beta_param|
 			{ value: lg2, state: state3 } = draw_log_gamma_unit(open_f64, state2, beta_param, d2, c2, scale)
 			val =
 				if lg1 >= lg2 {
-					1.0 / (1.0 + Math.exp((lg2 - lg1) / scale))
+					# The spacing above 1 is twice the spacing below it.
+					# Taking the reciprocal of 1 + e skips the cell just below 1.
+					e = Math.exp((lg2 - lg1) / scale)
+					1.0 - e / (1.0 + e)
 				} else {
 					e = Math.exp((lg1 - lg2) / scale)
 					e / (1.0 + e)
@@ -1894,10 +1903,16 @@ count_ratio : CountFamily, U64 -> F64
 count_ratio = |family, n|
 	match family {
 		Poisson(lambda) => lambda / (n + 1).to_f64()
-		NegBin(m, a) => {
-			r = 1.0 / a
-			(n.to_f64() + r) / (n + 1).to_f64() * (m / (r + m))
-		}
+		NegBin(m, a) =>
+			if a <= 1.0 {
+				# Scale by a to avoid overflow in 1/a. The first factor is
+				# at most one, even for the largest finite mean.
+				(1.0 + a * n.to_f64()) / (n + 1).to_f64() * (m / (1.0 + a * m))
+			} else {
+				# For a > 1 use the reciprocal to avoid overflow in a*m or a*n.
+				r = 1.0 / a
+				(n.to_f64() + r) / (n + 1).to_f64() * (m / (r + m))
+			}
 		Binomial(trials, _, odds) => (trials - n).to_f64() / (n + 1).to_f64() * odds
 	}
 
@@ -1906,10 +1921,7 @@ count_ratio_bound : CountFamily, U64 -> F64
 count_ratio_bound = |family, n|
 	match family {
 		Poisson(_) => count_ratio(family, n)
-		NegBin(m, a) => {
-			r = 1.0 / a
-			if (r >= 1.0) count_ratio(family, n) else m / (r + m)
-		}
+		NegBin(m, a) => if (a <= 1.0) count_ratio(family, n) else m / (1.0 / a + m)
 		Binomial(_, _, _) => count_ratio(family, n)
 	}
 
@@ -1927,8 +1939,23 @@ build_count_table = |family, lo, hi| {
 	start = clamp_u64(count_mode(family), lo, hi)
 	var $sum = 1.0
 
+	# At a central mode the 1e-26 tail cutoff is roughly 11 standard
+	# deviations away for large, nearly normal counts. Reserve space only
+	# as a hint. The ratio bounds below still decide where to stop, and
+	# a table truncated to one tail can be much narrower.
+	reserve = if start == lo or start == hi {
+		0.U64
+	} else {
+		variance = match family {
+			Poisson(lambda) => lambda
+			NegBin(m, a) => m * (1.0 + a * m)
+			Binomial(trials, p, _) => trials.to_f64() * p * (1.0 - p)
+		}
+		min_u64(count_cap // 2, f64_floor_to_u64(11.0 * sqrt_pos(variance)))
+	}
+
 	# Upward walk from start toward hi.
-	var $ups = []
+	var $ups = List.with_capacity(min_u64(reserve, hi - start))
 	var $w = 1.0
 	var $n = start
 	var $go = True
@@ -1956,7 +1983,7 @@ build_count_table = |family, lo, hi| {
 	}
 
 	# Downward walk from start toward lo (only runs when start > lo, where log-concave).
-	var $downs = []
+	var $downs = List.with_capacity(min_u64(reserve, start - lo))
 	$w = 1.0
 	$n = start
 	$go = True

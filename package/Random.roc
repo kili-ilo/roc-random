@@ -135,8 +135,9 @@ Random :: [].{
 	## - Xoshiro assigns a distinct initial state to each ID. To fix the
 	##   distance between workers, use successive `next_stream()` jumps.
 	## - PCG uses the low 32 seed bits. IDs below 2^31 select distinct
-	##   variants, which can still share output bits. IDs below 2^63
-	##   select distinct starting states. Higher IDs can collide.
+	##   variants and adjust the starting position to separate aligned
+	##   32-bit draws. Variants can still share output bits. IDs below
+	##   2^63 select distinct starting states. Higher IDs can collide.
 	## - Philox assigns a counter range to each ID. `next_stream()` moves
 	##   to the next numbered ID, so assign that ID only once.
 	##
@@ -816,12 +817,13 @@ Random :: [].{
 	weighted_try = |entries| Distributions.weighted_try(unit_open_f64, entries)
 
 	## Choose uniformly from `first` and `rest` (always non-empty).
+	## Choosing from a single item consumes one `u64` draw.
 	##
 	## ```roc
 	## suit = Random.choice("Hearts", ["Diamonds", "Clubs", "Spades"])
 	## ```
 	choice : a, List(a) -> Generator(a)
-	choice = |first, rest| Core.choice_with(first, rest, |range| bounded_u64(0, range - 1))
+	choice = |first, rest| Core.choice_with(first, rest, below_u64)
 
 	## Choose uniformly from `items`, returning `Err(ListWasEmpty)` if empty.
 	##
@@ -836,8 +838,9 @@ Random :: [].{
 		}
 
 	## Select a value by relative weight in `O(log K)` time per draw.
-	## With all weights zero, every value has the same chance. Positive
-	## infinite weights split the draw equally and exclude finite weights.
+	## All-zero weights use the same uniform draw as `choice`. A single
+	## item consumes one `u64` draw, even when its weight is zero.
+	## Positive infinite weights split the draw equally and exclude finite weights.
 	## The first invalid weight gives
 	## `Err(NegativeWeight(index))` or `Err(NaNWeight(index))`. Indices start at zero.
 	##
@@ -848,7 +851,7 @@ Random :: [].{
 	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, half_open_f64, below_u64)
 
 	## Choose from a list of weighted items, returning `Err(ListWasEmpty)` if empty.
-	## The same weight rules as `choice_weighted` apply.
+	## The same weight and state advancement rules as `choice_weighted` apply.
 	##
 	## ```roc
 	## terrain = Random.choice_weighted_try([("Water", 7.0), ("Land", 3.0)])?
@@ -883,13 +886,9 @@ half_open_f32 = dispatch(Core.map(Xoshiro.u64, Core.high_f32), Core.map(Pcg.u32,
 half_open_f64 : Random.Generator(F64)
 half_open_f64 = dispatch(Core.map(Xoshiro.u64, Core.high_f64), Core.map(Pcg.u64, Core.pcg_f64), Core.map(Philox.u64, Core.high_f64))
 
+# Core.choice_with always supplies 1 + rest.len(), including the all-zero fallback.
 below_u64 : U64 -> Random.Generator(U64)
-below_u64 = |range|
-	if range <= 1 {
-		Random.static(0)
-	} else {
-		Random.bounded_u64(0, range - 1)
-	}
+below_u64 = |range| Random.bounded_u64(0, range - 1)
 
 default_pcg_sequence_id : U32
 default_pcg_sequence_id = U32.shr_zf_wrap(2_891_336_453, 1)
@@ -916,16 +915,22 @@ mix_seed_and_stream = |seed, stream| {
 	if (mixed == seed) seed_mixed.bitwise_xor(splitmix64_mix(splitmix64_gamma)) else mixed
 }
 
-# PCG has 31 bits of sequence ID and 32 bits of position. Keep the legacy
-# offset within group zero. Each further group permutes the offsets by XOR
-# and starts from a different seed, until the 32-bit group space is full.
+# Each group permutes the 31-bit variant offsets. At a fixed offset, XOR
+# with a distinct 32-bit group gives a distinct seed for every ID below 2^63.
+# Mask the offset first so the discarded variant bit cannot cancel a group bit.
 pcg_stream : U32, U64 -> Pcg.State
 pcg_stream = |seed, stream| {
 	group = stream.shr_zf_wrap(31)
 	mixed = splitmix64_mix(group)
-	offset = stream.to_u32_wrap().bitwise_xor(mixed.to_u32_wrap())
+	offset = stream.to_u32_wrap().bitwise_xor(mixed.to_u32_wrap()).bitwise_and(0x7fff_ffff)
 	phase = if (group <= 0xffff_ffff) group.to_u32_wrap() else mixed.shr_zf_wrap(32).to_u32_wrap()
-	Pcg.seed_variant(seed.bitwise_xor(phase), default_pcg_sequence_id.plus_wrap(offset))
+
+	# Within a group, let k be the lowest bit where two offsets differ.
+	# Odd multiplication preserves that difference in the seeds, while
+	# increments (2 * sequence_id + 1) agree through bit k. PCG's odd
+	# multiplier then keeps bit k different at every aligned 32-bit step.
+	position = phase.bitwise_xor(offset.times_wrap(0x9e37_79b9))
+	Pcg.seed_variant(seed.bitwise_xor(position), default_pcg_sequence_id.plus_wrap(offset))
 }
 
 # Tests ------------------------------------------------------------------------
@@ -997,17 +1002,46 @@ expect {
 	$ok
 }
 
-## Retain the original PCG sequence mapping for every supported variant ID.
+## Pin the PCG variant and phase, including IDs in other groups that select
+## the default variant. The last three must each use a different seed.
 expect {
-	[0.U64, 1, 0x3fff_ffff, 0x7fff_ffff].all(
-		|stream| {
-			expected = Pcg.seed_variant(42, default_pcg_sequence_id.plus_wrap(stream.to_u32_wrap()))
-			base = Random.init({ seed: 42, algorithm: Pcg, stream })
-			high31 = Random.init({ seed: 42, algorithm: Pcg, stream: stream + 0x8000_0000 })
-			high32 = Random.init({ seed: 42, algorithm: Pcg, stream: stream + 0x1_0000_0000 })
-			base == Random.from_pcg(expected) and base != high31 and base != high32 and high31 != high32
+	[
+		(0.U64, 0.U32, 0.U32),
+		(1, 1, 0x9e37_79b9),
+		(0x3fff_ffff, 0x3fff_ffff, 0xa1c8_8647),
+		(0x4000_0000, 0x4000_0000, 0x4000_0000),
+		(0x7fff_ffff, 0x7fff_ffff, 0xe1c8_8647),
+		(0x900b_05e5, 0, 1),
+		(0x1_3a2b_148a, 0, 2),
+		(0x7fff_ffff_e8c2_c97c, 0, 0xffff_ffff),
+	].all(
+		|(stream, offset, position)| {
+			expected = Pcg.seed_variant((42.U32).bitwise_xor(position), default_pcg_sequence_id.plus_wrap(offset))
+			Random.init({ seed: 42, algorithm: Pcg, stream }) == Random.from_pcg(expected)
 		},
 	)
+}
+
+## Stream 0 and 2^30 used to agree on every other word, including the high
+## half of every u64. Check both halves for each possible differing bit.
+expect {
+	var $ok = True
+	for stream in [0.U64, 0x7fff_ffff, 0x1234_5678_9abc_def0] {
+		base = Random.init({ seed: 42, algorithm: Pcg, stream })
+		for bit in 0.U8..<31 {
+			other = stream.bitwise_xor((1.U64).shl_wrap(bit))
+			var $left = base
+			var $right = Random.init({ seed: 42, algorithm: Pcg, stream: other })
+			for _ in 0..<8 {
+				a = Random.u32($left)
+				b = Random.u32($right)
+				$ok = $ok and a.value != b.value
+				$left = a.state
+				$right = b.state
+			}
+		}
+	}
+	$ok
 }
 
 ## Philox resets the output position and increments the same stream ID modulo 2^64.
@@ -1209,6 +1243,22 @@ expect {
 		and all_zero.contains(B)
 }
 
+## A singleton consumes one u64 even when every weight is zero.
+expect {
+	var $ok = True
+	for algorithm in [Xoshiro, Pcg, Philox] {
+		initial = Random.init({ seed: 42, algorithm })
+		expected = { value: 99.U64, state: Random.u64(initial).state }
+		$ok = $ok and Random.step(initial, Random.choice(99.U64, [])) == expected
+		for w in [0.0, -0.0, 1.0, F64.infinity] {
+			item = (99.U64, w)
+			$ok = $ok and Random.step(initial, Random.choice_weighted(item, [])?) == expected
+				and Random.step(initial, Random.choice_weighted_try([item])?) == expected
+		}
+	}
+	$ok
+}
+
 ## chain feeds the first generator's output into the next generator.
 expect {
 	gen = Random.chain(Random.static(3), |count| Random.list(Random.static(4), count))
@@ -1275,6 +1325,8 @@ expect {
 	items = [10.U64, 20, 30, 40, 50]
 	weights = [(1.U64, 0.0), (2, 1.5), (3, 0.0), (4, 3.25), (5, 0.25)]
 	all_pos_weights = [(1.U64, 2.0), (2, 1.5), (3, 4.0), (4, 3.25)]
+	singleton = (99.U64, 0.0)
+	zero_weight = Random.choice_weighted(singleton, [])?
 
 	x_ok =
 		Random.list(Random.u8, 8)(rx).value == Xoshiro.list(Xoshiro.u8, 8)(ax).value
@@ -1295,6 +1347,7 @@ expect {
 			and Random.shuffle(items)(rx).value == Xoshiro.shuffle(items)(ax).value
 			and Random.list(Random.choice(0.U64, items), 16)(rx).value == Xoshiro.list(Xoshiro.choice(0.U64, items), 16)(ax).value
 			and Random.step(rx, Random.choice(99.U64, [])).state == Random.from_xoshiro(Xoshiro.step(ax, Xoshiro.choice(99.U64, [])).state)
+			and Random.step(rx, zero_weight).state == Random.from_xoshiro(Xoshiro.step(ax, Xoshiro.choice_weighted(singleton, [])?).state)
 			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 0.5), weights)?, 16)(ax).value
 			and Random.list(Random.choice_weighted((0.U64, 1.0), all_pos_weights)?, 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 1.0), all_pos_weights)?, 16)(ax).value
 
@@ -1311,6 +1364,7 @@ expect {
 			and Random.shuffle(items)(rp).value == Pcg.shuffle(items)(ap).value
 			and Random.list(Random.choice(0.U64, items), 16)(rp).value == Pcg.list(Pcg.choice(0.U64, items), 16)(ap).value
 			and Random.step(rp, Random.choice(99.U64, [])).state == Random.from_pcg(Pcg.step(ap, Pcg.choice(99.U64, [])).state)
+			and Random.step(rp, zero_weight).state == Random.from_pcg(Pcg.step(ap, Pcg.choice_weighted(singleton, [])?).state)
 			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rp).value == Pcg.list(Pcg.choice_weighted((0.U64, 0.5), weights)?, 16)(ap).value
 
 	ph_ok =
@@ -1326,6 +1380,7 @@ expect {
 			and Random.shuffle(items)(rph).value == Philox.shuffle(items)(aph).value
 			and Random.list(Random.choice(0.U64, items), 16)(rph).value == Philox.list(Philox.choice(0.U64, items), 16)(aph).value
 			and Random.step(rph, Random.choice(99.U64, [])).state == Random.from_philox(Philox.step(aph, Philox.choice(99.U64, [])).state)
+			and Random.step(rph, zero_weight).state == Random.from_philox(Philox.step(aph, Philox.choice_weighted(singleton, [])?).state)
 			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rph).value == Philox.list(Philox.choice_weighted((0.U64, 0.5), weights)?, 16)(aph).value
 
 	x_ok and p_ok and ph_ok

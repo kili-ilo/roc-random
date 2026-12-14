@@ -15,15 +15,19 @@ Performance :: [].{
 		advanced_pcg_u32_workload,
 		advanced_philox_u64_workload,
 		random_init_streams_workload,
+		random_init_pcg_streams_workload,
 		random_normal_workload,
 		advanced_distributions_xoshiro_normal_workload,
 		random_exponential_workload,
 		random_triangular_workload,
 		random_gamma_workload,
+		beta_workload("random-beta-list", 5.0),
+		beta_workload("random-beta-skew-list", 0.05),
 		random_poisson_workload,
 		random_binomial_workload,
 		truncated_pert_workload,
 		poisson_table_workload,
+		nb2_table_scenario,
 		advanced_distributions_quantiles_workload,
 		choice_weighted_by_categories_workload,
 		random_bool_scenario,
@@ -132,6 +136,23 @@ random_init_streams_workload = Bench.workload({
 	max_growth: Linear,
 })
 
+# Keep the algorithm static in both workloads to measure specialized calls.
+random_init_pcg_streams_workload : Target
+random_init_pcg_streams_workload = Bench.workload({
+	name: "random-init-pcg-streams",
+	cases: [250, 500, 1000, 2000, 4000],
+	setup: |n| n,
+	run: |n| {
+		var $acc = 0.U64
+		for stream in 0.U64..<n {
+			{ value, .. } = Random.step(Random.init({ seed: 42, stream, algorithm: Pcg }), Random.u64)
+			$acc = $acc.bitwise_xor(value)
+		}
+		$acc
+	},
+	max_growth: Linear,
+})
+
 # Non-uniform distribution and weighted-choice scaling workloads ---------------
 
 unwrap_bench_gen : Try(a, _) -> a
@@ -191,6 +212,16 @@ random_gamma_workload = Bench.workload({
 	max_growth: Linear,
 })
 
+beta_workload : Str, F64 -> Target
+beta_workload = |name, beta| Bench.workload({
+	name,
+	cases: [200, 400, 800, 1600],
+	setup: |n| { n, gen: unwrap_bench_gen(Random.beta({ alpha: 2.0, beta })) },
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
 random_poisson_workload : Target
 random_poisson_workload = Bench.workload({
 	name: "random-poisson-list",
@@ -238,6 +269,17 @@ poisson_table_workload = Bench.workload({
 	},
 	measure: Bench.input(|n| { std_dev: n }),
 	max_growth: Linear,
+})
+
+# Include the cost of compiling the wider support near the Poisson limit.
+nb2_table_scenario : Target
+nb2_table_scenario = Bench.scenario({
+	name: "nb2-large-mean-table",
+	setup: || 1e9,
+	run: |mean| match Random.Advanced.Distributions.neg_bin_table({ mean, dispersion: 5e-10 }) {
+		Ok(table) => table.len()
+		Err(_) => crash "unexpected NB2 table error"
+	},
 })
 
 advanced_distributions_quantiles_workload : Target
