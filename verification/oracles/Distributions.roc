@@ -5,6 +5,7 @@ import star.Star
 import star.Target
 
 ## Non-uniform distribution correctness, monotonicity, error validation,
+## CDF/quantile inversion, CountTable log-PMF reference, custom uniform source,
 ## allocation, leak, parity, and CLT moment oracles.
 Distributions :: [].{
 	all : List(Target)
@@ -13,16 +14,25 @@ Distributions :: [].{
 		continuous_distributions_target,
 		discrete_distributions_target,
 		distribution_moments_and_parity_target,
+		distribution_cdf_quantile_inversion_target,
+		count_table_log_pmf_oracle_target,
+		custom_uniform_source_oracle_target,
 	]
 }
 
 # Helpers ----------------------------------------------------------------------
+
+two_pow_neg_52 : F64
+two_pow_neg_52 = F64.from_bits(0x3cb0_0000_0000_0000)
 
 u_min_open : F64
 u_min_open = F64.from_bits(0x3ca0_0000_0000_0000)
 
 u_max_open : F64
 u_max_open = 1.0 - F64.from_bits(0x3ca0_0000_0000_0000)
+
+midpoint_from_u64 : U64 -> F64
+midpoint_from_u64 = |bits| (bits.shr_zf_wrap(12).to_f64() + 0.5) * two_pow_neg_52
 
 abs_f64 : F64 -> F64
 abs_f64 = |x| if (x < 0.0) 0.0 - x else x
@@ -183,9 +193,15 @@ check_continuous! = |input| {
 		Random.triangular({ lo: tri_lo, hi: tri_hi, mode: tri_mode, bounds: Between({ lo: tri_t_lo, hi: tri_t_hi }) }),
 		"triangular-between",
 	)
-	pert_gen = expect_ok(Random.pert({ lo: tri_lo, mode: tri_mode, hi: tri_hi, lambda: 4.0 }), "pert")
+	pert_gen = expect_ok(
+		Advanced.Distributions.pert(Random.unit_open_f64, { lo: tri_lo, mode: tri_mode, hi: tri_hi, lambda: 4.0 }),
+		"pert",
+	)
 	pert_trunc = expect_ok(
-		Random.pert({ lo: tri_lo, mode: tri_mode, hi: tri_hi, lambda: 4.0, bounds: Between({ lo: tri_t_lo, hi: tri_t_hi }) }),
+		Advanced.Distributions.pert(
+			Random.unit_open_f64,
+			{ lo: tri_lo, mode: tri_mode, hi: tri_hi, lambda: 4.0, bounds: Between({ lo: tri_t_lo, hi: tri_t_hi }) },
+		),
 		"pert-between",
 	)
 	gamma_small_gen = expect_ok(Random.gamma({ shape: shape_small, scale: gamma_scale }), "gamma-small")
@@ -282,16 +298,34 @@ check_continuous! = |input| {
 			lin_knots = [{ p: 0.1, value: -10.0 }, { p: 0.5, value: 0.0 }, { p: 0.9, value: 10.0 }]
 			pos_knots = [{ p: 0.1, value: 1.0 }, { p: 0.5, value: 2.5 }, { p: 0.9, value: 5.0 }]
 
-			q_lin_lin = expect_ok(Random.quantiles({ knots: lin_knots, log_scale: False, tails: Linear }), "q-lin-lin")
-			q_lin_exp = expect_ok(Random.quantiles({ knots: lin_knots, log_scale: False, tails: Exponential }), "q-lin-exp")
+			q_lin_lin = expect_ok(
+				Advanced.Distributions.quantiles(Random.unit_open_f64, { knots: lin_knots, log_scale: False, tails: Linear }),
+				"q-lin-lin",
+			)
+			q_lin_exp = expect_ok(
+				Advanced.Distributions.quantiles(Random.unit_open_f64, { knots: lin_knots, log_scale: False, tails: Exponential }),
+				"q-lin-exp",
+			)
 			q_lin_trunc = expect_ok(
-				Random.quantiles({ knots: lin_knots, log_scale: False, tails: Exponential, bounds: Between({ lo: -5.0, hi: 15.0 }) }),
+				Advanced.Distributions.quantiles(
+					Random.unit_open_f64,
+					{ knots: lin_knots, log_scale: False, tails: Exponential, bounds: Between({ lo: -5.0, hi: 15.0 }) },
+				),
 				"q-lin-trunc",
 			)
-			q_log_lin = expect_ok(Random.quantiles({ knots: pos_knots, log_scale: True, tails: Linear }), "q-log-lin")
-			q_log_exp = expect_ok(Random.quantiles({ knots: pos_knots, log_scale: True, tails: Exponential }), "q-log-exp")
+			q_log_lin = expect_ok(
+				Advanced.Distributions.quantiles(Random.unit_open_f64, { knots: pos_knots, log_scale: True, tails: Linear }),
+				"q-log-lin",
+			)
+			q_log_exp = expect_ok(
+				Advanced.Distributions.quantiles(Random.unit_open_f64, { knots: pos_knots, log_scale: True, tails: Exponential }),
+				"q-log-exp",
+			)
 			q_log_trunc = expect_ok(
-				Random.quantiles({ knots: pos_knots, log_scale: True, tails: Exponential, bounds: Between({ lo: 1.5, hi: 6.0 }) }),
+				Advanced.Distributions.quantiles(
+					Random.unit_open_f64,
+					{ knots: pos_knots, log_scale: True, tails: Exponential, bounds: Between({ lo: 1.5, hi: 6.0 }) },
+				),
 				"q-log-trunc",
 			)
 
@@ -351,21 +385,21 @@ check_continuous! = |input| {
 	check_err(Random.triangular({ lo: 5.0, hi: 5.0, mode: 5.0 }), |e| e == InvalidParams, "triangular lo==hi")
 	check_err(Random.triangular({ lo: 0.0, hi: 1.0, mode: 2.0 }), |e| e == InvalidParams, "triangular mode>hi")
 	check_err(Random.triangular({ lo: 0.0, hi: 1.0, mode: 0.5, bounds: Above(2.0) }), |e| e == TruncationMassTooSmall, "triangular empty bounds")
-	check_err(Random.pert({ lo: 1.0, mode: 2.0, hi: 3.0, lambda: 0.0 }), |e| e == InvalidParams, "pert lambda=0")
-	check_err(Random.pert({ lo: 3.0, mode: 2.0, hi: 1.0 }), |e| e == InvalidParams, "pert lo>hi")
-	check_err(Random.pert({ lo: 0.0, mode: 0.5, hi: 1.0, bounds: Above(2.0) }), |e| e == TruncationMassTooSmall, "pert empty bounds")
+	check_err(Advanced.Distributions.pert(Random.unit_open_f64, { lo: 1.0, mode: 2.0, hi: 3.0, lambda: 0.0 }), |e| e == InvalidParams, "pert lambda=0")
+	check_err(Advanced.Distributions.pert(Random.unit_open_f64, { lo: 3.0, mode: 2.0, hi: 1.0 }), |e| e == InvalidParams, "pert lo>hi")
+	check_err(Advanced.Distributions.pert(Random.unit_open_f64, { lo: 0.0, mode: 0.5, hi: 1.0, bounds: Above(2.0) }), |e| e == TruncationMassTooSmall, "pert empty bounds")
 	check_err(Random.gamma({ shape: 0.0 }), |e| e == InvalidParams, "gamma shape=0")
 	check_err(Random.gamma({ shape: 2.0, scale: -1.0 }), |e| e == InvalidParams, "gamma scale<0")
 	check_err(Random.beta({ alpha: 0.0, beta: 1.0 }), |e| e == InvalidParams, "beta alpha=0")
 	check_err(Random.beta({ alpha: 1.0, beta: -1.0 }), |e| e == InvalidParams, "beta beta<0")
-	check_err(Random.quantiles({ knots: [{ p: 0.5, value: 1.0 }] }), |e| e == InvalidKnots, "quantiles 1 knot")
+	check_err(Advanced.Distributions.quantiles(Random.unit_open_f64, { knots: [{ p: 0.5, value: 1.0 }] }), |e| e == InvalidKnots, "quantiles 1 knot")
 	check_err(
-		Random.quantiles({ knots: [{ p: 0.5, value: 1.0 }, { p: 0.5, value: 2.0 }] }),
+		Advanced.Distributions.quantiles(Random.unit_open_f64, { knots: [{ p: 0.5, value: 1.0 }, { p: 0.5, value: 2.0 }] }),
 		|e| e == InvalidKnots,
 		"quantiles duplicate p",
 	)
 	check_err(
-		Random.quantiles({ knots: [{ p: 0.1, value: 1.0 }, { p: 0.9, value: 100.0 }], log_scale: True, tails: Exponential }),
+		Advanced.Distributions.quantiles(Random.unit_open_f64, { knots: [{ p: 0.1, value: 1.0 }, { p: 0.9, value: 100.0 }], log_scale: True, tails: Exponential }),
 		|e| e == InfiniteTailVariance,
 		"quantiles infinite Pareto tail variance",
 	)
@@ -479,9 +513,9 @@ check_discrete! = |input| {
 			pois_big = expect_ok(Random.poisson({ lambda: 1000.0 }), "poisson-1000")
 			pois_trunc = expect_ok(Random.poisson({ lambda, min: 1, max: 15 }), "poisson-trunc")
 
-			nb_zero_disp = expect_ok(Random.neg_bin({ mean: lambda, dispersion: 0.0 }), "neg_bin-disp-0")
-			nb_pos = expect_ok(Random.neg_bin({ mean: lambda, dispersion }), "neg_bin-pos")
-			nb_trunc = expect_ok(Random.neg_bin({ mean: lambda, dispersion, min: 2, max: 20 }), "neg_bin-trunc")
+			nb_zero_disp = expect_ok(Advanced.Distributions.neg_bin(Random.unit_open_f64, { mean: lambda, dispersion: 0.0 }), "neg_bin-disp-0")
+			nb_pos = expect_ok(Advanced.Distributions.neg_bin(Random.unit_open_f64, { mean: lambda, dispersion }), "neg_bin-pos")
+			nb_trunc = expect_ok(Advanced.Distributions.neg_bin(Random.unit_open_f64, { mean: lambda, dispersion, min: 2, max: 20 }), "neg_bin-trunc")
 
 			bin_zero_t = expect_ok(Random.binomial({ trials: 0, probability: p }), "binomial-t0")
 			bin_p0 = expect_ok(Random.binomial({ trials, probability: 0.0 }), "binomial-p0")
@@ -587,7 +621,7 @@ check_discrete! = |input| {
 	bern_pre = expect_ok(Random.bernoulli(p), "bernoulli-pre")
 	geom_pre = expect_ok(Random.geometric(p), "geometric-pre")
 	pois_pre = expect_ok(Random.poisson({ lambda: lambda }), "poisson-pre")
-	nb_pre = expect_ok(Random.neg_bin({ mean: lambda, dispersion }), "neg_bin-pre")
+	nb_pre = expect_ok(Advanced.Distributions.neg_bin(Random.unit_open_f64, { mean: lambda, dispersion }), "neg_bin-pre")
 	bin_pre = expect_ok(Random.binomial({ trials, probability: p }), "binomial-pre")
 	mix_pre = expect_ok(
 		Random.weighted(
@@ -618,9 +652,9 @@ check_discrete! = |input| {
 	check_err(Random.poisson({ lambda: -1.0 }), |e| e == InvalidParams, "poisson lambda<0")
 	check_err(Random.poisson({ lambda: 3.0, min: 5, max: 4 }), |e| e == EmptySupport, "poisson min>max")
 	check_err(Random.poisson({ lambda: 0.0, min: 1 }), |e| e == EmptySupport, "poisson lambda=0 min=1")
-	check_err(Random.neg_bin({ mean: 0.0 }), |e| e == InvalidParams, "neg_bin mean=0")
-	check_err(Random.neg_bin({ mean: 5.0, dispersion: -0.1 }), |e| e == InvalidParams, "neg_bin dispersion<0")
-	check_err(Random.neg_bin({ mean: 5.0, min: 6, max: 2 }), |e| e == EmptySupport, "neg_bin min>max")
+	check_err(Advanced.Distributions.neg_bin(Random.unit_open_f64, { mean: 0.0 }), |e| e == InvalidParams, "neg_bin mean=0")
+	check_err(Advanced.Distributions.neg_bin(Random.unit_open_f64, { mean: 5.0, dispersion: -0.1 }), |e| e == InvalidParams, "neg_bin dispersion<0")
+	check_err(Advanced.Distributions.neg_bin(Random.unit_open_f64, { mean: 5.0, min: 6, max: 2 }), |e| e == EmptySupport, "neg_bin min>max")
 	check_err(Random.binomial({ trials: 10, probability: -0.1 }), |e| e == InvalidParams, "binomial p<0")
 	check_err(Random.binomial({ trials: 10, probability: 1.5 }), |e| e == InvalidParams, "binomial p>1")
 	check_err(Random.binomial({ trials: 10, probability: 0.5, min: 11 }), |e| e == EmptySupport, "binomial min>trials")
@@ -713,76 +747,82 @@ check_moments_and_parity = |input| {
 	# Xoshiro parity
 	rx = Random.init({ seed: input.seed, algorithm: Xoshiro })
 	ax = Advanced.Xoshiro.seed(input.seed)
-	ax_pois = expect_ok(Advanced.Xoshiro.poisson({ lambda: 6.5 }), "ax-pois")
-	ax_tri = expect_ok(Advanced.Xoshiro.triangular({ lo: 0.0, hi: 10.0, mode: 2.0 }), "ax-tri")
+	ax_sn = Advanced.Distributions.standard_normal(Advanced.Xoshiro.unit_open_f64)
+	ax_pois = expect_ok(Advanced.Distributions.poisson(Advanced.Xoshiro.unit_open_f64, { lambda: 6.5 }), "ax-pois")
+	ax_tri = expect_ok(Advanced.Distributions.triangular(Advanced.Xoshiro.unit_open_f64, { lo: 0.0, hi: 10.0, mode: 2.0 }), "ax-tri")
 	ax_mix = expect_ok(
-		Advanced.Xoshiro.weighted(
+		Advanced.Distributions.weighted(
+			Advanced.Xoshiro.unit_open_f64,
 			{ weight: 1.0, generator: Advanced.Xoshiro.static(10.U64) },
 			[{ weight: 3.0, generator: Advanced.Xoshiro.static(20.U64) }],
 		),
 		"ax-mix",
 	)
-	if F64.to_bits(Random.step(rx, Random.standard_normal).value) != F64.to_bits(Advanced.Xoshiro.step(ax, Advanced.Xoshiro.standard_normal).value) {
-		crash "Random Xoshiro standard_normal disagreed with Advanced.Xoshiro"
+	if F64.to_bits(Random.step(rx, Random.standard_normal).value) != F64.to_bits(Advanced.Xoshiro.step(ax, ax_sn).value) {
+		crash "Random Xoshiro standard_normal disagreed with Advanced.Distributions + Advanced.Xoshiro"
 	}
 	if Random.step(rx, r_pois).value != Advanced.Xoshiro.step(ax, ax_pois).value {
-		crash "Random Xoshiro poisson disagreed with Advanced.Xoshiro"
+		crash "Random Xoshiro poisson disagreed with Advanced.Distributions + Advanced.Xoshiro"
 	}
 	if F64.to_bits(Random.step(rx, r_tri).value) != F64.to_bits(Advanced.Xoshiro.step(ax, ax_tri).value) {
-		crash "Random Xoshiro triangular disagreed with Advanced.Xoshiro"
+		crash "Random Xoshiro triangular disagreed with Advanced.Distributions + Advanced.Xoshiro"
 	}
 	if Random.step(rx, r_mix).value != Advanced.Xoshiro.step(ax, ax_mix).value {
-		crash "Random Xoshiro weighted disagreed with Advanced.Xoshiro"
+		crash "Random Xoshiro weighted disagreed with Advanced.Distributions + Advanced.Xoshiro"
 	}
 
 	# Pcg parity
 	rp = Random.init({ seed: input.seed, algorithm: Pcg })
 	ap = Advanced.Pcg.seed(input.seed.to_u32_wrap())
-	ap_pois = expect_ok(Advanced.Pcg.poisson({ lambda: 6.5 }), "ap-pois")
-	ap_tri = expect_ok(Advanced.Pcg.triangular({ lo: 0.0, hi: 10.0, mode: 2.0 }), "ap-tri")
+	ap_sn = Advanced.Distributions.standard_normal(Advanced.Pcg.unit_open_f64)
+	ap_pois = expect_ok(Advanced.Distributions.poisson(Advanced.Pcg.unit_open_f64, { lambda: 6.5 }), "ap-pois")
+	ap_tri = expect_ok(Advanced.Distributions.triangular(Advanced.Pcg.unit_open_f64, { lo: 0.0, hi: 10.0, mode: 2.0 }), "ap-tri")
 	ap_mix = expect_ok(
-		Advanced.Pcg.weighted(
+		Advanced.Distributions.weighted(
+			Advanced.Pcg.unit_open_f64,
 			{ weight: 1.0, generator: Advanced.Pcg.static(10.U64) },
 			[{ weight: 3.0, generator: Advanced.Pcg.static(20.U64) }],
 		),
 		"ap-mix",
 	)
-	if F64.to_bits(Random.step(rp, Random.standard_normal).value) != F64.to_bits(Advanced.Pcg.step(ap, Advanced.Pcg.standard_normal).value) {
-		crash "Random Pcg standard_normal disagreed with Advanced.Pcg"
+	if F64.to_bits(Random.step(rp, Random.standard_normal).value) != F64.to_bits(Advanced.Pcg.step(ap, ap_sn).value) {
+		crash "Random Pcg standard_normal disagreed with Advanced.Distributions + Advanced.Pcg"
 	}
 	if Random.step(rp, r_pois).value != Advanced.Pcg.step(ap, ap_pois).value {
-		crash "Random Pcg poisson disagreed with Advanced.Pcg"
+		crash "Random Pcg poisson disagreed with Advanced.Distributions + Advanced.Pcg"
 	}
 	if F64.to_bits(Random.step(rp, r_tri).value) != F64.to_bits(Advanced.Pcg.step(ap, ap_tri).value) {
-		crash "Random Pcg triangular disagreed with Advanced.Pcg"
+		crash "Random Pcg triangular disagreed with Advanced.Distributions + Advanced.Pcg"
 	}
 	if Random.step(rp, r_mix).value != Advanced.Pcg.step(ap, ap_mix).value {
-		crash "Random Pcg weighted disagreed with Advanced.Pcg"
+		crash "Random Pcg weighted disagreed with Advanced.Distributions + Advanced.Pcg"
 	}
 
 	# Philox parity
 	rph = Random.init({ seed: input.seed, algorithm: Philox })
 	aph = Advanced.Philox.seed(input.seed)
-	aph_pois = expect_ok(Advanced.Philox.poisson({ lambda: 6.5 }), "aph-pois")
-	aph_tri = expect_ok(Advanced.Philox.triangular({ lo: 0.0, hi: 10.0, mode: 2.0 }), "aph-tri")
+	aph_sn = Advanced.Distributions.standard_normal(Advanced.Philox.unit_open_f64)
+	aph_pois = expect_ok(Advanced.Distributions.poisson(Advanced.Philox.unit_open_f64, { lambda: 6.5 }), "aph-pois")
+	aph_tri = expect_ok(Advanced.Distributions.triangular(Advanced.Philox.unit_open_f64, { lo: 0.0, hi: 10.0, mode: 2.0 }), "aph-tri")
 	aph_mix = expect_ok(
-		Advanced.Philox.weighted(
+		Advanced.Distributions.weighted(
+			Advanced.Philox.unit_open_f64,
 			{ weight: 1.0, generator: Advanced.Philox.static(10.U64) },
 			[{ weight: 3.0, generator: Advanced.Philox.static(20.U64) }],
 		),
 		"aph-mix",
 	)
-	if F64.to_bits(Random.step(rph, Random.standard_normal).value) != F64.to_bits(Advanced.Philox.step(aph, Advanced.Philox.standard_normal).value) {
-		crash "Random Philox standard_normal disagreed with Advanced.Philox"
+	if F64.to_bits(Random.step(rph, Random.standard_normal).value) != F64.to_bits(Advanced.Philox.step(aph, aph_sn).value) {
+		crash "Random Philox standard_normal disagreed with Advanced.Distributions + Advanced.Philox"
 	}
 	if Random.step(rph, r_pois).value != Advanced.Philox.step(aph, aph_pois).value {
-		crash "Random Philox poisson disagreed with Advanced.Philox"
+		crash "Random Philox poisson disagreed with Advanced.Distributions + Advanced.Philox"
 	}
 	if F64.to_bits(Random.step(rph, r_tri).value) != F64.to_bits(Advanced.Philox.step(aph, aph_tri).value) {
-		crash "Random Philox triangular disagreed with Advanced.Philox"
+		crash "Random Philox triangular disagreed with Advanced.Distributions + Advanced.Philox"
 	}
 	if Random.step(rph, r_mix).value != Advanced.Philox.step(aph, aph_mix).value {
-		crash "Random Philox weighted disagreed with Advanced.Philox"
+		crash "Random Philox weighted disagreed with Advanced.Distributions + Advanced.Philox"
 	}
 
 	# CLT sample-mean checks (N = 4000, tolerance = 6 standard errors).
@@ -845,5 +885,941 @@ distribution_moments_and_parity_target = Fuzz.target_with({
 	],
 	generator: moments_input_gen,
 	test: check_moments_and_parity,
+	show: Str.inspect,
+})
+
+# 5. Continuous CDF / inverse-CDF inversion, monotonicity, bounds & symmetry --
+
+InversionInput : {
+	u1_bits : U64,
+	u2_bits : U64,
+	mean_raw : I16,
+	std_raw : U16,
+	mu_raw : I16,
+	sigma_raw : U16,
+	rate_raw : U16,
+	mode_frac_raw : U8,
+	pert_lambda_raw : U8,
+}
+
+inversion_input_gen : Fuzz.Generator(InversionInput)
+inversion_input_gen = {
+	u1_bits: Fuzz.u64,
+	u2_bits: Fuzz.u64,
+	mean_raw: Fuzz.i16,
+	std_raw: Fuzz.u16,
+	mu_raw: Fuzz.i16,
+	sigma_raw: Fuzz.u16,
+	rate_raw: Fuzz.u16,
+	mode_frac_raw: Fuzz.u8,
+	pert_lambda_raw: Fuzz.u8,
+}.Fuzz
+
+check_cdf_quantile_pair : (F64 -> F64), (F64 -> F64), F64, F64, Bool, F64, F64, Str -> {}
+check_cdf_quantile_pair = |q, cdf, lo_bound, hi_bound, strictly_positive, u_lo, u_hi, label| {
+	probes = [u_lo, u_hi, u_min_open, u_max_open, 0.5, 0.9, 0.99]
+
+	for u in probes {
+		x = q(u)
+		if !x.is_finite() {
+			crash "${label}: quantile returned non-finite at u=${u.to_str()}"
+		}
+		if x < lo_bound or x > hi_bound {
+			crash "${label}: quantile ${x.to_str()} out of [${lo_bound.to_str()}, ${hi_bound.to_str()}] at u=${u.to_str()}"
+		}
+		if strictly_positive and !(x > 0.0) {
+			crash "${label}: quantile ${x.to_str()} not strictly positive at u=${u.to_str()}"
+		}
+		p = cdf(x)
+		if !p.is_finite() or p < 0.0 or p > 1.0 {
+			crash "${label}: cdf returned out-of-range ${p.to_str()} at x=${x.to_str()}"
+		}
+		if abs_f64(p - u) >= 1e-8 {
+			crash "${label}: |cdf(quantile(u)) - u| >= 1e-8 at u=${u.to_str()}, cdf=${p.to_str()}"
+		}
+	}
+
+	# Monotonicity on fuzzed ordered pair u_lo <= u_hi and across sorted midpoints.
+	if q(u_lo) > q(u_hi) {
+		crash "${label}: quantile violated monotonicity on fuzzed pair (${u_lo.to_str()}, ${u_hi.to_str()})"
+	}
+	if cdf(q(u_lo)) > cdf(q(u_hi)) {
+		crash "${label}: cdf violated monotonicity on fuzzed pair"
+	}
+
+	sorted_extremes = [u_min_open, 0.5, 0.9, 0.99, u_max_open]
+	var $prev_x = -(F64.infinity)
+	for u in sorted_extremes {
+		x = q(u)
+		if x < $prev_x {
+			crash "${label}: quantile violated monotonicity across extremes at u=${u.to_str()}"
+		}
+		$prev_x = x
+	}
+}
+
+check_cdf_quantile_inversion : InversionInput -> Fuzz.Outcome
+check_cdf_quantile_inversion = |input| {
+	u_a = midpoint_from_u64(input.u1_bits)
+	u_b = midpoint_from_u64(input.u2_bits)
+	(u_lo, u_hi) = if (u_a <= u_b) (u_a, u_b) else (u_b, u_a)
+
+	mean = input.mean_raw.to_f64() / 327.68
+	std_dev = 0.25 + (input.std_raw.to_f64() / 65535.0) * 9.75
+	mu = input.mu_raw.to_f64() / 8192.0
+	sigma = 0.1 + (input.sigma_raw.to_f64() / 65535.0) * 1.4
+	rate = 0.1 + (input.rate_raw.to_f64() / 65535.0) * 19.9
+	tri_lo = mean - std_dev
+	tri_hi = mean + 2.0 * std_dev
+	tri_span = tri_hi - tri_lo
+	tri_mode = tri_lo + tri_span * (input.mode_frac_raw.to_f64() / 255.0)
+	tri_t_lo = tri_lo + 0.2 * tri_span
+	tri_t_hi = tri_lo + 0.8 * tri_span
+	pert_lambda = 1.0 + (input.pert_lambda_raw.to_f64() / 255.0) * 5.0
+
+	neg_inf = -(F64.infinity)
+	pos_inf = F64.infinity
+
+	# Normal: untruncated + Between + Above + Below
+	norm_cfg = { mean, std_dev, bounds: Unbounded }
+	norm_q = expect_ok(Advanced.Distributions.normal_quantile(norm_cfg), "norm-q")
+	norm_cdf = expect_ok(Advanced.Distributions.normal_cdf(norm_cfg), "norm-cdf")
+	check_cdf_quantile_pair(norm_q, norm_cdf, neg_inf, pos_inf, False, u_lo, u_hi, "normal-unbounded")
+
+	# Exact antithetic symmetry for untruncated Normal: Q(u) + Q(1 - u) ≈ 2 * mean.
+	sym_tol = 1e-11 * (1.0 + abs_f64(mean) + std_dev)
+	for u in [u_lo, u_hi, u_min_open, u_max_open, 0.5, 0.9, 0.99] {
+		sym_sum = norm_q(u) + norm_q(1.0 - u)
+		if abs_f64(sym_sum - 2.0 * mean) > sym_tol {
+			crash "normal_quantile violated antithetic symmetry at u=${u.to_str()}: sum=${sym_sum.to_str()}, 2*mean=${(2.0 * mean).to_str()}"
+		}
+	}
+
+	nb_lo = mean - 1.5 * std_dev
+	nb_hi = mean + 1.5 * std_dev
+	norm_between_cfg = { mean, std_dev, bounds: Between({ lo: nb_lo, hi: nb_hi }) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.normal_quantile(norm_between_cfg), "norm-between-q"),
+		expect_ok(Advanced.Distributions.normal_cdf(norm_between_cfg), "norm-between-cdf"),
+		nb_lo,
+		nb_hi,
+		False,
+		u_lo,
+		u_hi,
+		"normal-between",
+	)
+
+	na_lo = mean + 0.5 * std_dev
+	norm_above_cfg = { mean, std_dev, bounds: Above(na_lo) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.normal_quantile(norm_above_cfg), "norm-above-q"),
+		expect_ok(Advanced.Distributions.normal_cdf(norm_above_cfg), "norm-above-cdf"),
+		na_lo,
+		pos_inf,
+		False,
+		u_lo,
+		u_hi,
+		"normal-above",
+	)
+
+	nbl_hi = mean - 0.5 * std_dev
+	norm_below_cfg = { mean, std_dev, bounds: Below(nbl_hi) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.normal_quantile(norm_below_cfg), "norm-below-q"),
+		expect_ok(Advanced.Distributions.normal_cdf(norm_below_cfg), "norm-below-cdf"),
+		neg_inf,
+		nbl_hi,
+		False,
+		u_lo,
+		u_hi,
+		"normal-below",
+	)
+
+	# LogNormal: untruncated + Between + Above
+	ln_cfg = { mu, sigma, bounds: Unbounded }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.log_normal_quantile(ln_cfg), "ln-q"),
+		expect_ok(Advanced.Distributions.log_normal_cdf(ln_cfg), "ln-cdf"),
+		0.0,
+		pos_inf,
+		True,
+		u_lo,
+		u_hi,
+		"log-normal-unbounded",
+	)
+
+	ln_lo = Advanced.Math.exp(mu - sigma)
+	ln_hi = Advanced.Math.exp(mu + sigma)
+	ln_between_cfg = { mu, sigma, bounds: Between({ lo: ln_lo, hi: ln_hi }) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.log_normal_quantile(ln_between_cfg), "ln-between-q"),
+		expect_ok(Advanced.Distributions.log_normal_cdf(ln_between_cfg), "ln-between-cdf"),
+		ln_lo,
+		ln_hi,
+		True,
+		u_lo,
+		u_hi,
+		"log-normal-between",
+	)
+
+	ln_above_lo = Advanced.Math.exp(mu + 0.5 * sigma)
+	ln_above_cfg = { mu, sigma, bounds: Above(ln_above_lo) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.log_normal_quantile(ln_above_cfg), "ln-above-q"),
+		expect_ok(Advanced.Distributions.log_normal_cdf(ln_above_cfg), "ln-above-cdf"),
+		ln_above_lo,
+		pos_inf,
+		True,
+		u_lo,
+		u_hi,
+		"log-normal-above",
+	)
+
+	# Exponential
+	exp_cfg = { rate: rate }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.exponential_quantile(exp_cfg), "exp-q"),
+		expect_ok(Advanced.Distributions.exponential_cdf(exp_cfg), "exp-cdf"),
+		0.0,
+		pos_inf,
+		False,
+		u_lo,
+		u_hi,
+		"exponential",
+	)
+
+	# Triangular: untruncated + truncated
+	tri_cfg = { lo: tri_lo, hi: tri_hi, mode: tri_mode, bounds: Unbounded }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.triangular_quantile(tri_cfg), "tri-q"),
+		expect_ok(Advanced.Distributions.triangular_cdf(tri_cfg), "tri-cdf"),
+		tri_lo,
+		tri_hi,
+		False,
+		u_lo,
+		u_hi,
+		"triangular-unbounded",
+	)
+
+	tri_trunc_cfg = { lo: tri_lo, hi: tri_hi, mode: tri_mode, bounds: Between({ lo: tri_t_lo, hi: tri_t_hi }) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.triangular_quantile(tri_trunc_cfg), "tri-trunc-q"),
+		expect_ok(Advanced.Distributions.triangular_cdf(tri_trunc_cfg), "tri-trunc-cdf"),
+		tri_t_lo,
+		tri_t_hi,
+		False,
+		u_lo,
+		u_hi,
+		"triangular-between",
+	)
+
+	# PERT: untruncated + Between + upper-tail reflection (u_lo > split)
+	pert_cfg = { lo: tri_lo, mode: tri_mode, hi: tri_hi, lambda: pert_lambda, bounds: Unbounded }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.pert_quantile(pert_cfg), "pert-q"),
+		expect_ok(Advanced.Distributions.pert_cdf(pert_cfg), "pert-cdf"),
+		tri_lo,
+		tri_hi,
+		False,
+		u_lo,
+		u_hi,
+		"pert-unbounded",
+	)
+
+	pert_trunc_cfg = { lo: tri_lo, mode: tri_mode, hi: tri_hi, lambda: pert_lambda, bounds: Between({ lo: tri_t_lo, hi: tri_t_hi }) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.pert_quantile(pert_trunc_cfg), "pert-trunc-q"),
+		expect_ok(Advanced.Distributions.pert_cdf(pert_trunc_cfg), "pert-trunc-cdf"),
+		tri_t_lo,
+		tri_t_hi,
+		False,
+		u_lo,
+		u_hi,
+		"pert-between",
+	)
+
+	pert_upper_lo = tri_lo + 0.65 * tri_span
+	pert_upper_cfg = { lo: tri_lo, mode: tri_lo + 0.2 * tri_span, hi: tri_hi, lambda: pert_lambda, bounds: Above(pert_upper_lo) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.pert_quantile(pert_upper_cfg), "pert-upper-q"),
+		expect_ok(Advanced.Distributions.pert_cdf(pert_upper_cfg), "pert-upper-cdf"),
+		pert_upper_lo,
+		tri_hi,
+		False,
+		u_lo,
+		u_hi,
+		"pert-above-upper-tail",
+	)
+
+	# Quantiles: linear & log scale, linear & exponential tails, untruncated & truncated
+	lin_knots = [{ p: 0.1, value: -10.0 }, { p: 0.5, value: 0.0 }, { p: 0.9, value: 10.0 }]
+	pos_knots = [{ p: 0.1, value: 1.0 }, { p: 0.5, value: 2.5 }, { p: 0.9, value: 5.0 }]
+
+	q_ll_cfg = { knots: lin_knots, log_scale: False, tails: Linear, bounds: Unbounded }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_ll_cfg), "q-ll-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_ll_cfg), "q-ll-cdf"),
+		neg_inf,
+		pos_inf,
+		False,
+		u_lo,
+		u_hi,
+		"quantiles-lin-lin",
+	)
+
+	q_ll_t_cfg = { knots: lin_knots, log_scale: False, tails: Linear, bounds: Between({ lo: -5.0, hi: 8.0 }) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_ll_t_cfg), "q-ll-t-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_ll_t_cfg), "q-ll-t-cdf"),
+		-5.0,
+		8.0,
+		False,
+		u_lo,
+		u_hi,
+		"quantiles-lin-lin-trunc",
+	)
+
+	q_le_cfg = { knots: lin_knots, log_scale: False, tails: Exponential, bounds: Unbounded }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_le_cfg), "q-le-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_le_cfg), "q-le-cdf"),
+		neg_inf,
+		pos_inf,
+		False,
+		u_lo,
+		u_hi,
+		"quantiles-lin-exp",
+	)
+
+	q_le_t_cfg = { knots: lin_knots, log_scale: False, tails: Exponential, bounds: Between({ lo: -5.0, hi: 15.0 }) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_le_t_cfg), "q-le-t-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_le_t_cfg), "q-le-t-cdf"),
+		-5.0,
+		15.0,
+		False,
+		u_lo,
+		u_hi,
+		"quantiles-lin-exp-trunc",
+	)
+
+	q_le_up_cfg = { knots: lin_knots, log_scale: False, tails: Exponential, bounds: Above(12.0) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_le_up_cfg), "q-le-up-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_le_up_cfg), "q-le-up-cdf"),
+		12.0,
+		pos_inf,
+		False,
+		u_lo,
+		u_hi,
+		"quantiles-lin-exp-upper",
+	)
+
+	q_gl_cfg = { knots: pos_knots, log_scale: True, tails: Linear, bounds: Unbounded }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_gl_cfg), "q-gl-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_gl_cfg), "q-gl-cdf"),
+		0.0,
+		pos_inf,
+		True,
+		u_lo,
+		u_hi,
+		"quantiles-log-lin",
+	)
+
+	q_gl_t_cfg = { knots: pos_knots, log_scale: True, tails: Linear, bounds: Between({ lo: 1.5, hi: 4.5 }) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_gl_t_cfg), "q-gl-t-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_gl_t_cfg), "q-gl-t-cdf"),
+		1.5,
+		4.5,
+		True,
+		u_lo,
+		u_hi,
+		"quantiles-log-lin-trunc",
+	)
+
+	q_ge_cfg = { knots: pos_knots, log_scale: True, tails: Exponential, bounds: Unbounded }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_ge_cfg), "q-ge-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_ge_cfg), "q-ge-cdf"),
+		0.0,
+		pos_inf,
+		True,
+		u_lo,
+		u_hi,
+		"quantiles-log-exp",
+	)
+
+	q_ge_t_cfg = { knots: pos_knots, log_scale: True, tails: Exponential, bounds: Between({ lo: 1.5, hi: 6.0 }) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_ge_t_cfg), "q-ge-t-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_ge_t_cfg), "q-ge-t-cdf"),
+		1.5,
+		6.0,
+		True,
+		u_lo,
+		u_hi,
+		"quantiles-log-exp-trunc",
+	)
+
+	q_ge_up_cfg = { knots: pos_knots, log_scale: True, tails: Exponential, bounds: Above(5.5) }
+	check_cdf_quantile_pair(
+		expect_ok(Advanced.Distributions.quantiles_quantile(q_ge_up_cfg), "q-ge-up-q"),
+		expect_ok(Advanced.Distributions.quantiles_cdf(q_ge_up_cfg), "q-ge-up-cdf"),
+		5.5,
+		pos_inf,
+		True,
+		u_lo,
+		u_hi,
+		"quantiles-log-exp-upper",
+	)
+
+	Fuzz.keep
+}
+
+distribution_cdf_quantile_inversion_target : Target
+distribution_cdf_quantile_inversion_target = Fuzz.target_with({
+	name: "distribution-cdf-quantile-inversion",
+	examples: [
+		Fuzz.example({
+			name: "typical-midpoints",
+			revision: "1",
+			make: || {
+				u1_bits: 0x4000_0000_0000_0000,
+				u2_bits: 0xc000_0000_0000_0000,
+				mean_raw: 0,
+				std_raw: 6553,
+				mu_raw: 0,
+				sigma_raw: 16384,
+				rate_raw: 6553,
+				mode_frac_raw: 128,
+				pert_lambda_raw: 153,
+			},
+		}),
+		Fuzz.example({
+			name: "extreme-u-and-skewed-modes",
+			revision: "1",
+			make: || {
+				u1_bits: 0,
+				u2_bits: U64.highest,
+				mean_raw: I16.lowest,
+				std_raw: U16.highest,
+				mu_raw: I16.highest,
+				sigma_raw: U16.highest,
+				rate_raw: 0,
+				mode_frac_raw: 0,
+				pert_lambda_raw: 255,
+			},
+		}),
+		Fuzz.example({
+			name: "upper-mode-edge",
+			revision: "1",
+			make: || {
+				u1_bits: 0x0000_0000_0000_1000,
+				u2_bits: 0xffff_ffff_ffff_0000,
+				mean_raw: I16.highest,
+				std_raw: 0,
+				mu_raw: I16.lowest,
+				sigma_raw: 0,
+				rate_raw: U16.highest,
+				mode_frac_raw: 255,
+				pert_lambda_raw: 0,
+			},
+		}),
+	],
+	generator: inversion_input_gen,
+	test: check_cdf_quantile_inversion,
+	show: Str.inspect,
+})
+
+# 6. Independent lgamma log-PMF reference oracle for CountTable ---------------
+
+CountTableInput : {
+	u_bits : U64,
+	lambda_raw : U16,
+	disp_raw : U16,
+	prob_raw : U16,
+	trials : U8,
+}
+
+count_table_input_gen : Fuzz.Generator(CountTableInput)
+count_table_input_gen = {
+	u_bits: Fuzz.u64,
+	lambda_raw: Fuzz.u16,
+	disp_raw: Fuzz.u16,
+	prob_raw: Fuzz.u16,
+	trials: Fuzz.u8_in(1, 60),
+}.Fuzz
+
+build_ref_cdf : (U64 -> F64), U64, U64 -> List(F64)
+build_ref_cdf = |log_pmf, ref_lo, ref_hi| {
+	count = ref_hi - ref_lo + 1
+	var $log_ws = List.with_capacity(count)
+	var $max_lw = -(F64.infinity)
+	var $k = ref_lo
+	while $k <= ref_hi {
+		lw = log_pmf($k)
+		$log_ws = $log_ws.append(lw)
+		if lw > $max_lw {
+			$max_lw = lw
+		}
+		$k = $k + 1
+	}
+
+	max_lw = $max_lw
+	var $ws = List.with_capacity(count)
+	var $total = 0.0
+	for lw in $log_ws {
+		w = Advanced.Math.exp(lw - max_lw)
+		$ws = $ws.append(w)
+		$total = $total + w
+	}
+
+	total = $total
+	last = count - 1
+	var $cdf = List.with_capacity(count)
+	var $run = 0.0
+	var $i = 0.U64
+	for w in $ws {
+		$run = $run + w
+		v = if ($i == last) 1.0 else $run / total
+		$cdf = $cdf.append(if (v > 1.0) 1.0 else v)
+		$i = $i + 1
+	}
+	$cdf
+}
+
+ref_cdf_at : List(F64), U64, U64, U64 -> F64
+ref_cdf_at = |cdf, ref_lo, ref_hi, n|
+	if n < ref_lo {
+		0.0
+	} else if n >= ref_hi {
+		1.0
+	} else {
+		cdf.get(n - ref_lo) ?? 1.0
+	}
+
+check_count_table_against_ref : Advanced.Distributions.CountTable, (U64 -> F64), U64, U64, F64, Str -> {}
+check_count_table_against_ref = |table, log_pmf, min_bound, max_bound, u_fuzz, label| {
+	t_len = table.len()
+	t_min = table.min_value()
+	t_max = table.max_value()
+
+	if t_len < 1 {
+		crash "${label}: CountTable.len() < 1"
+	}
+	if t_min > t_max or t_len != t_max - t_min + 1 {
+		crash "${label}: inconsistent CountTable min/max/len"
+	}
+	if t_min < min_bound or t_max > max_bound {
+		crash "${label}: CountTable support [${t_min.to_str()}, ${t_max.to_str()}] outside [${min_bound.to_str()}, ${max_bound.to_str()}]"
+	}
+
+	# Extend reference window beyond compiled support (clamped to [min_bound, max_bound])
+	# so premature tail truncation would show up as CDF error.
+	ref_lo = if (t_min - min_bound > 32) t_min - 32 else min_bound
+	ref_hi = if (max_bound - t_max > 32) t_max + 32 else max_bound
+	ref_cdf = build_ref_cdf(log_pmf, ref_lo, ref_hi)
+
+	# Check boundary CDF values outside compiled table.
+	if t_min > 0 and table.cdf_at(t_min - 1) != 0.0 {
+		crash "${label}: table.cdf_at(min_value - 1) != 0.0"
+	}
+	if table.cdf_at(t_max) != 1.0 {
+		crash "${label}: table.cdf_at(max_value) != 1.0"
+	}
+	if t_max < U64.highest and table.cdf_at(t_max + 1) != 1.0 {
+		crash "${label}: table.cdf_at(max_value + 1) != 1.0"
+	}
+
+	# Compare table.cdf_at(n) against normalized lgamma reference CDF across the full window.
+	var $n = ref_lo
+	while $n <= ref_hi {
+		got = table.cdf_at($n)
+		ref_v = ref_cdf_at(ref_cdf, ref_lo, ref_hi, $n)
+		if abs_f64(got - ref_v) > 1e-9 {
+			crash "${label}: cdf_at(${$n.to_str()})=${got.to_str()} disagreed with lgamma ref=${ref_v.to_str()}"
+		}
+		$n = $n + 1
+	}
+
+	# Verify exact discrete quantile bracket F_ref(sample - 1) <= u < F_ref(sample)
+	# across fuzzed u and forced extremes [2^-53, 1 - 2^-53].
+	for u in [u_fuzz, u_min_open, u_max_open, 0.5] {
+		sample = table.sample_u(u)
+		if sample < t_min or sample > t_max {
+			crash "${label}: sample_u(${u.to_str()})=${sample.to_str()} outside [${t_min.to_str()}, ${t_max.to_str()}]"
+		}
+		f_prev = if (sample == 0) 0.0 else ref_cdf_at(ref_cdf, ref_lo, ref_hi, sample - 1)
+		f_curr = ref_cdf_at(ref_cdf, ref_lo, ref_hi, sample)
+		if f_prev > u + 1e-9 or !(u < f_curr + 1e-9) {
+			crash "${label}: sample_u(${u.to_str()})=${sample.to_str()} violated bracket [${f_prev.to_str()}, ${f_curr.to_str()})"
+		}
+	}
+}
+
+poisson_log_pmf : F64 -> (U64 -> F64)
+poisson_log_pmf = |lambda| {
+	ln_lambda = expect_ok(Advanced.Math.ln(lambda), "poisson-ln-lambda")
+	|k| k.to_f64() * ln_lambda - lambda - Advanced.Math.lgamma((k + 1).to_f64())
+}
+
+neg_bin_log_pmf : F64, F64 -> (U64 -> F64)
+neg_bin_log_pmf = |mean, dispersion| {
+	r = 1.0 / dispersion
+	lg_r = Advanced.Math.lgamma(r)
+	ln_p = expect_ok(Advanced.Math.ln(r / (r + mean)), "nb-ln-p")
+	ln_q = expect_ok(Advanced.Math.ln(mean / (r + mean)), "nb-ln-q")
+	|k| {
+		kf = k.to_f64()
+		Advanced.Math.lgamma(kf + r) - lg_r - Advanced.Math.lgamma(kf + 1.0) + r * ln_p + kf * ln_q
+	}
+}
+
+binomial_log_pmf : U64, F64 -> (U64 -> F64)
+binomial_log_pmf = |trials, p| {
+	lg_n1 = Advanced.Math.lgamma((trials + 1).to_f64())
+	ln_p = expect_ok(Advanced.Math.ln(p), "bin-ln-p")
+	ln_q = expect_ok(Advanced.Math.log1p(0.0 - p), "bin-ln-q")
+	|k| {
+		kf = k.to_f64()
+		rem = (trials - k).to_f64()
+		lg_n1 - Advanced.Math.lgamma(kf + 1.0) - Advanced.Math.lgamma(rem + 1.0) + kf * ln_p + rem * ln_q
+	}
+}
+
+check_count_table_log_pmf : CountTableInput -> Fuzz.Outcome
+check_count_table_log_pmf = |input| {
+	u_fuzz = midpoint_from_u64(input.u_bits)
+	lambda = 0.25 + (input.lambda_raw.to_f64() / 65535.0) * 19.75
+	dispersion = 0.05 + (input.disp_raw.to_f64() / 65535.0) * 1.95
+	p = 0.05 + (input.prob_raw.to_f64() / 65535.0) * 0.9
+	trials = input.trials.to_u64()
+
+	# 1. Poisson untruncated, large lambda = 1000, and zero-truncated [1, 15].
+	pois_ref = poisson_log_pmf(lambda)
+	pois_tbl = expect_ok(Advanced.Distributions.poisson_table({ lambda: lambda }), "poisson-table")
+	check_count_table_against_ref(pois_tbl, pois_ref, 0, U64.highest, u_fuzz, "poisson-untruncated")
+
+	pois_1000_tbl = expect_ok(Advanced.Distributions.poisson_table({ lambda: 1000.0 }), "poisson-1000-table")
+	check_count_table_against_ref(pois_1000_tbl, poisson_log_pmf(1000.0), 0, U64.highest, u_fuzz, "poisson-1000")
+
+	pois_zt_tbl = expect_ok(Advanced.Distributions.poisson_table({ lambda, min: 1, max: 15 }), "poisson-zt-table")
+	check_count_table_against_ref(pois_zt_tbl, pois_ref, 1, 15, u_fuzz, "poisson-zero-truncated")
+
+	# 2. NegBin: dispersion = 0 exact parity with Poisson, positive dispersion untruncated & truncated.
+	nb0_tbl = expect_ok(Advanced.Distributions.neg_bin_table({ mean: lambda, dispersion: 0.0 }), "nb-disp-0-table")
+	if nb0_tbl.min_value() != pois_tbl.min_value() or nb0_tbl.max_value() != pois_tbl.max_value() or nb0_tbl.len() != pois_tbl.len() {
+		crash "neg_bin_table(dispersion: 0.0) support disagreed with poisson_table"
+	}
+	for u in [u_fuzz, u_min_open, u_max_open, 0.5] {
+		if nb0_tbl.sample_u(u) != pois_tbl.sample_u(u) {
+			crash "neg_bin_table(dispersion: 0.0).sample_u disagreed with poisson_table.sample_u"
+		}
+	}
+	check_count_table_against_ref(nb0_tbl, pois_ref, 0, U64.highest, u_fuzz, "neg-bin-disp-0")
+
+	nb_ref = neg_bin_log_pmf(lambda, dispersion)
+	nb_tbl = expect_ok(Advanced.Distributions.neg_bin_table({ mean: lambda, dispersion }), "nb-pos-table")
+	check_count_table_against_ref(nb_tbl, nb_ref, 0, U64.highest, u_fuzz, "neg-bin-positive")
+
+	nb_trunc_tbl = expect_ok(Advanced.Distributions.neg_bin_table({ mean: lambda, dispersion, min: 2, max: 20 }), "nb-trunc-table")
+	check_count_table_against_ref(nb_trunc_tbl, nb_ref, 2, 20, u_fuzz, "neg-bin-truncated")
+
+	# 3. Binomial: untruncated and truncated.
+	bin_ref = binomial_log_pmf(trials, p)
+	bin_tbl = expect_ok(Advanced.Distributions.binomial_table({ trials, probability: p }), "bin-table")
+	check_count_table_against_ref(bin_tbl, bin_ref, 0, trials, u_fuzz, "binomial-untruncated")
+
+	bin_max = if (trials > 1) trials - 1 else trials
+	bin_min = if (bin_max > 0) 1.U64 else 0.U64
+	bin_trunc_tbl = expect_ok(
+		Advanced.Distributions.binomial_table({ trials, probability: p, min: bin_min, max: bin_max }),
+		"bin-trunc-table",
+	)
+	check_count_table_against_ref(bin_trunc_tbl, bin_ref, bin_min, bin_max, u_fuzz, "binomial-truncated")
+
+	Fuzz.keep
+}
+
+count_table_log_pmf_oracle_target : Target
+count_table_log_pmf_oracle_target = Fuzz.target_with({
+	name: "count-table-log-pmf-oracle",
+	examples: [
+		Fuzz.example({ name: "typical-counts", revision: "1", make: || { u_bits: 0x8000_0000_0000_0000, lambda_raw: 16384, disp_raw: 16384, prob_raw: 22000, trials: 25 } }),
+		Fuzz.example({ name: "low-extremes", revision: "1", make: || { u_bits: 0, lambda_raw: 0, disp_raw: 0, prob_raw: 0, trials: 1 } }),
+		Fuzz.example({ name: "high-extremes", revision: "1", make: || { u_bits: U64.highest, lambda_raw: U16.highest, disp_raw: U16.highest, prob_raw: U16.highest, trials: 60 } }),
+	],
+	generator: count_table_input_gen,
+	test: check_count_table_log_pmf,
+	show: Str.inspect,
+})
+
+# 7. Caller-defined custom uniform source & state oracle ----------------------
+
+CustomSourceInput : {
+	u1_bits : U64,
+	u2_bits : U64,
+	mean_raw : I16,
+	std_raw : U16,
+	rate_raw : U16,
+	lambda_raw : U16,
+	trials : U8,
+	prob_raw : U16,
+}
+
+custom_source_input_gen : Fuzz.Generator(CustomSourceInput)
+custom_source_input_gen = {
+	u1_bits: Fuzz.u64,
+	u2_bits: Fuzz.u64,
+	mean_raw: Fuzz.i16,
+	std_raw: Fuzz.u16,
+	rate_raw: Fuzz.u16,
+	lambda_raw: Fuzz.u16,
+	trials: Fuzz.u8_in(1, 50),
+	prob_raw: Fuzz.u16,
+}.Fuzz
+
+StubState : {
+	index : U64,
+	values : List(F64),
+}
+
+stub_open_f64 : Advanced.Distributions.Generator(StubState, F64)
+stub_open_f64 = |{ index, values }| {
+	len = values.len()
+	u = if (len == 0) 0.5 else values.get(index % len) ?? 0.5
+	{ value: u, state: { index: index + 1, values } }
+}
+
+WeylState : {
+	counter : U64,
+}
+
+weyl_open_f64 : Advanced.Distributions.Generator(WeylState, F64)
+weyl_open_f64 = |{ counter }| {
+	next = counter.plus_wrap(1)
+	raw = next.times_wrap(0x9e37_79b9_7f4a_7c15)
+	{ value: midpoint_from_u64(raw), state: { counter: next } }
+}
+
+check_custom_uniform_source : CustomSourceInput -> Fuzz.Outcome
+check_custom_uniform_source = |input| {
+	u1 = midpoint_from_u64(input.u1_bits)
+	u2 = midpoint_from_u64(input.u2_bits)
+	values = [u1, u2, u_min_open, u_max_open, 0.5]
+
+	mean = input.mean_raw.to_f64() / 327.68
+	std_dev = 0.25 + (input.std_raw.to_f64() / 65535.0) * 9.75
+	rate = 0.1 + (input.rate_raw.to_f64() / 65535.0) * 19.9
+	lambda = 0.25 + (input.lambda_raw.to_f64() / 65535.0) * 19.75
+	trials = input.trials.to_u64()
+	p = 0.05 + (input.prob_raw.to_f64() / 65535.0) * 0.9
+
+	# Build generators over the custom StubState and matching direct evaluators.
+	sn_gen = Advanced.Distributions.standard_normal(stub_open_f64)
+	sn_q = expect_ok(Advanced.Distributions.normal_quantile({}), "custom-sn-q")
+
+	norm_cfg = { mean, std_dev, bounds: Between({ lo: mean - 1.5 * std_dev, hi: mean + 1.5 * std_dev }) }
+	norm_gen = expect_ok(Advanced.Distributions.normal(stub_open_f64, norm_cfg), "custom-norm-gen")
+	norm_q = expect_ok(Advanced.Distributions.normal_quantile(norm_cfg), "custom-norm-q")
+
+	ln_cfg = { mu: 0.25, sigma: 0.6, bounds: Between({ lo: 0.5, hi: 3.0 }) }
+	ln_gen = expect_ok(Advanced.Distributions.log_normal(stub_open_f64, ln_cfg), "custom-ln-gen")
+	ln_q = expect_ok(Advanced.Distributions.log_normal_quantile(ln_cfg), "custom-ln-q")
+
+	se_gen = Advanced.Distributions.standard_exponential(stub_open_f64)
+	se_q = expect_ok(Advanced.Distributions.exponential_quantile({ rate: 1.0 }), "custom-se-q")
+
+	exp_cfg = { rate: rate }
+	exp_gen = expect_ok(Advanced.Distributions.exponential(stub_open_f64, exp_cfg), "custom-exp-gen")
+	exp_q = expect_ok(Advanced.Distributions.exponential_quantile(exp_cfg), "custom-exp-q")
+
+	tri_cfg = { lo: mean - std_dev, hi: mean + 2.0 * std_dev, mode: mean, bounds: Unbounded }
+	tri_gen = expect_ok(Advanced.Distributions.triangular(stub_open_f64, tri_cfg), "custom-tri-gen")
+	tri_q = expect_ok(Advanced.Distributions.triangular_quantile(tri_cfg), "custom-tri-q")
+
+	pert_trunc_cfg = {
+		lo: mean - std_dev,
+		mode: mean,
+		hi: mean + 2.0 * std_dev,
+		lambda: 4.0,
+		bounds: Between({ lo: mean - 0.5 * std_dev, hi: mean + std_dev }),
+	}
+	pert_gen = expect_ok(Advanced.Distributions.pert(stub_open_f64, pert_trunc_cfg), "custom-pert-gen")
+	pert_q = expect_ok(Advanced.Distributions.pert_quantile(pert_trunc_cfg), "custom-pert-q")
+
+	q_cfg = {
+		knots: [{ p: 0.1, value: 1.0 }, { p: 0.5, value: 3.0 }, { p: 0.9, value: 7.0 }],
+		log_scale: True,
+		tails: Exponential,
+		bounds: Unbounded,
+	}
+	quant_gen = expect_ok(Advanced.Distributions.quantiles(stub_open_f64, q_cfg), "custom-quant-gen")
+	quant_q = expect_ok(Advanced.Distributions.quantiles_quantile(q_cfg), "custom-quant-q")
+
+	pois_cfg = { lambda, min: 1, max: 25 }
+	pois_gen = expect_ok(Advanced.Distributions.poisson(stub_open_f64, pois_cfg), "custom-pois-gen")
+	pois_tbl = expect_ok(Advanced.Distributions.poisson_table(pois_cfg), "custom-pois-tbl")
+	pois_tbl_gen = pois_tbl.generator(stub_open_f64)
+
+	nb_cfg = { mean: lambda, dispersion: 0.5, min: 0, max: U64.highest }
+	nb_gen = expect_ok(Advanced.Distributions.neg_bin(stub_open_f64, nb_cfg), "custom-nb-gen")
+	nb_tbl = expect_ok(Advanced.Distributions.neg_bin_table(nb_cfg), "custom-nb-tbl")
+	nb_tbl_gen = nb_tbl.generator(stub_open_f64)
+
+	bin_cfg = { trials, probability: p, min: 0, max: U64.highest }
+	bin_gen = expect_ok(Advanced.Distributions.binomial(stub_open_f64, bin_cfg), "custom-bin-gen")
+	bin_tbl = expect_ok(Advanced.Distributions.binomial_table(bin_cfg), "custom-bin-tbl")
+	bin_tbl_gen = bin_tbl.generator(stub_open_f64)
+
+	bern_gen = expect_ok(Advanced.Distributions.bernoulli(stub_open_f64, p), "custom-bern-gen")
+	weighted_gen = expect_ok(
+		Advanced.Distributions.weighted(
+			stub_open_f64,
+			{ weight: 1.0, generator: |s| { value: 10.U64, state: s } },
+			[{ weight: 3.0, generator: |s| { value: 20.U64, state: s } }],
+		),
+		"custom-weighted-gen",
+	)
+
+	# Step through every value in the stub list and verify bit-for-bit identity + state progression.
+	var $idx = 0.U64
+	for u in values {
+		st : StubState
+		st = { index: $idx, values }
+		next_idx = $idx + 1
+
+		r_sn = sn_gen(st)
+		if F64.to_bits(r_sn.value) != F64.to_bits(sn_q(u)) or r_sn.state.index != next_idx {
+			crash "custom stub standard_normal disagreed with normal_quantile"
+		}
+
+		r_norm = norm_gen(st)
+		if F64.to_bits(r_norm.value) != F64.to_bits(norm_q(u)) or r_norm.state.index != next_idx {
+			crash "custom stub normal disagreed with normal_quantile"
+		}
+
+		r_ln = ln_gen(st)
+		if F64.to_bits(r_ln.value) != F64.to_bits(ln_q(u)) or r_ln.state.index != next_idx {
+			crash "custom stub log_normal disagreed with log_normal_quantile"
+		}
+
+		r_se = se_gen(st)
+		if F64.to_bits(r_se.value) != F64.to_bits(se_q(u)) or r_se.state.index != next_idx {
+			crash "custom stub standard_exponential disagreed with exponential_quantile(1.0)"
+		}
+
+		r_exp = exp_gen(st)
+		if F64.to_bits(r_exp.value) != F64.to_bits(exp_q(u)) or r_exp.state.index != next_idx {
+			crash "custom stub exponential disagreed with exponential_quantile"
+		}
+
+		r_tri = tri_gen(st)
+		if F64.to_bits(r_tri.value) != F64.to_bits(tri_q(u)) or r_tri.state.index != next_idx {
+			crash "custom stub triangular disagreed with triangular_quantile"
+		}
+
+		r_pert = pert_gen(st)
+		if F64.to_bits(r_pert.value) != F64.to_bits(pert_q(u)) or r_pert.state.index != next_idx {
+			crash "custom stub truncated pert disagreed with pert_quantile"
+		}
+
+		r_quant = quant_gen(st)
+		if F64.to_bits(r_quant.value) != F64.to_bits(quant_q(u)) or r_quant.state.index != next_idx {
+			crash "custom stub quantiles disagreed with quantiles_quantile"
+		}
+
+		r_pois = pois_gen(st)
+		r_pois_t = pois_tbl_gen(st)
+		if r_pois.value != pois_tbl.sample_u(u) or r_pois_t.value != r_pois.value or r_pois.state.index != next_idx {
+			crash "custom stub poisson disagreed with poisson_table.sample_u"
+		}
+
+		r_nb = nb_gen(st)
+		r_nb_t = nb_tbl_gen(st)
+		if r_nb.value != nb_tbl.sample_u(u) or r_nb_t.value != r_nb.value or r_nb.state.index != next_idx {
+			crash "custom stub neg_bin disagreed with neg_bin_table.sample_u"
+		}
+
+		r_bin = bin_gen(st)
+		r_bin_t = bin_tbl_gen(st)
+		if r_bin.value != bin_tbl.sample_u(u) or r_bin_t.value != r_bin.value or r_bin.state.index != next_idx {
+			crash "custom stub binomial disagreed with binomial_table.sample_u"
+		}
+
+		r_bern = bern_gen(st)
+		if r_bern.value != (u < p) or r_bern.state.index != next_idx {
+			crash "custom stub bernoulli disagreed with u < p"
+		}
+
+		r_mix = weighted_gen(st)
+		expected_mix = if (u < 0.25) 10.U64 else 20.U64
+		if r_mix.value != expected_mix or r_mix.state.index != next_idx {
+			crash "custom stub weighted disagreed with expected CDF threshold"
+		}
+
+		$idx = $idx + 1
+	}
+
+	# Multi-uniform samplers (gamma, beta, untruncated pert) over a counter-based custom state.
+	gamma_gen = expect_ok(Advanced.Distributions.gamma(weyl_open_f64, { shape: 2.5, scale: 1.5 }), "custom-gamma")
+	beta_gen = expect_ok(Advanced.Distributions.beta(weyl_open_f64, { alpha: 2.0, beta: 3.0 }), "custom-beta")
+	pert_untrunc_gen = expect_ok(Advanced.Distributions.pert(weyl_open_f64, { lo: 1.0, mode: 3.0, hi: 9.0 }), "custom-pert-untrunc")
+
+	w0 : WeylState
+	w0 = { counter: input.u1_bits }
+	wg = gamma_gen(w0)
+	wb = beta_gen(wg.state)
+	wp = pert_untrunc_gen(wb.state)
+	if !wg.value.is_finite() or wg.value < 0.0 or wg.state.counter == w0.counter {
+		crash "custom WeylState gamma produced invalid value or did not advance state"
+	}
+	if !wb.value.is_finite() or wb.value < 0.0 or wb.value > 1.0 or wb.state.counter == wg.state.counter {
+		crash "custom WeylState beta produced invalid value or did not advance state"
+	}
+	if !wp.value.is_finite() or wp.value < 1.0 or wp.value > 9.0 or wp.state.counter == wb.state.counter {
+		crash "custom WeylState untruncated pert produced invalid value or did not advance state"
+	}
+
+	Fuzz.keep
+}
+
+custom_uniform_source_oracle_target : Target
+custom_uniform_source_oracle_target = Fuzz.target_with({
+	name: "custom-uniform-source-oracle",
+	examples: [
+		Fuzz.example({
+			name: "typical-custom-stub",
+			revision: "1",
+			make: || {
+				u1_bits: 0x3000_0000_0000_0000,
+				u2_bits: 0xb000_0000_0000_0000,
+				mean_raw: 0,
+				std_raw: 6553,
+				rate_raw: 6553,
+				lambda_raw: 16384,
+				trials: 20,
+				prob_raw: 22000,
+			},
+		}),
+		Fuzz.example({
+			name: "boundary-custom-stub",
+			revision: "1",
+			make: || {
+				u1_bits: 0,
+				u2_bits: U64.highest,
+				mean_raw: I16.lowest,
+				std_raw: U16.highest,
+				rate_raw: 0,
+				lambda_raw: U16.highest,
+				trials: 1,
+				prob_raw: U16.highest,
+			},
+		}),
+	],
+	generator: custom_source_input_gen,
+	test: check_custom_uniform_source,
 	show: Str.inspect,
 })

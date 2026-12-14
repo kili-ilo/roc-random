@@ -17,12 +17,13 @@ Performance :: [].{
 		advanced_philox_u64_workload,
 		random_init_streams_workload,
 		random_normal_workload,
+		advanced_distributions_xoshiro_normal_workload,
 		random_exponential_workload,
 		random_triangular_workload,
 		random_gamma_workload,
 		random_poisson_workload,
 		random_binomial_workload,
-		random_quantiles_workload,
+		advanced_distributions_quantiles_workload,
 		choice_weighted_by_categories_workload,
 		random_bool_scenario,
 		advanced_xoshiro_bool_scenario,
@@ -132,7 +133,7 @@ random_init_streams_workload = Bench.workload({
 
 # Non-uniform distribution and weighted-choice scaling workloads ---------------
 
-unwrap_bench_gen : Try(Random.Generator(a), _) -> Random.Generator(a)
+unwrap_bench_gen : Try(a, _) -> a
 unwrap_bench_gen = |res|
 	match res {
 		Ok(gen) => gen
@@ -145,6 +146,16 @@ random_normal_workload = Bench.workload({
 	cases: [200, 400, 800, 1600],
 	setup: |n| { n, gen: unwrap_bench_gen(Random.normal({ mean: 10.0, std_dev: 2.0 })) },
 	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+advanced_distributions_xoshiro_normal_workload : Target
+advanced_distributions_xoshiro_normal_workload = Bench.workload({
+	name: "advanced-distributions-xoshiro-normal-list",
+	cases: [200, 400, 800, 1600],
+	setup: |n| { n, gen: unwrap_bench_gen(Advanced.Distributions.normal(Advanced.Xoshiro.unit_open_f64, { mean: 10.0, std_dev: 2.0 })) },
+	run: |{ n, gen }| Advanced.Xoshiro.step(Advanced.Xoshiro.seed(42), Advanced.Xoshiro.list(gen, n)).value,
 	measure: Bench.input(|{ n, .. }| { count: n }),
 	max_growth: Linear,
 })
@@ -199,9 +210,9 @@ random_binomial_workload = Bench.workload({
 	max_growth: Linear,
 })
 
-random_quantiles_workload : Target
-random_quantiles_workload = Bench.workload({
-	name: "random-quantiles-list",
+advanced_distributions_quantiles_workload : Target
+advanced_distributions_quantiles_workload = Bench.workload({
+	name: "advanced-distributions-quantiles-list",
 	cases: [200, 400, 800, 1600],
 	setup: |n| {
 		knots = [
@@ -211,7 +222,7 @@ random_quantiles_workload = Bench.workload({
 			{ p: 0.75, value: 8.0 },
 			{ p: 0.9, value: 14.0 },
 		]
-		{ n, gen: unwrap_bench_gen(Random.quantiles({ knots, tails: Exponential })) }
+		{ n, gen: unwrap_bench_gen(Advanced.Distributions.quantiles(Random.unit_open_f64, { knots, tails: Exponential })) }
 	},
 	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
 	measure: Bench.input(|{ n, .. }| { count: n }),
