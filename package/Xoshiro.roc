@@ -38,7 +38,7 @@ Xoshiro :: [].{
 		## 2^128 outputs long. Matches `Xoshiro256PlusPlus::jump` in Rust's
 		## `rand_xoshiro`.
 		jump : State -> State
-		jump = |state| jump_with(state, jump_polynomial)
+		jump = |state| jump_with(state, 0x180e_c6d3_3cfd_0aba, 0xd5a6_1266_f0c9_392c, 0xa958_2618_e03f_c9aa, 0x39ab_dc45_29b1_661c)
 
 		## Jump the state forward by 2^192 steps.
 		##
@@ -46,7 +46,7 @@ Xoshiro :: [].{
 		## of which can be split with `jump`. Matches
 		## `Xoshiro256PlusPlus::long_jump` in Rust's `rand_xoshiro`.
 		long_jump : State -> State
-		long_jump = |state| jump_with(state, long_jump_polynomial)
+		long_jump = |state| jump_with(state, 0x76e1_5d3e_fefd_cbbf, 0xc500_4e44_1c52_2fb3, 0x7771_0069_854e_e241, 0x3910_9bb0_2acb_e635)
 	}
 
 	## Construct an initial `State` from a `U64` seed using SplitMix64.
@@ -100,7 +100,7 @@ Xoshiro :: [].{
 
 	## Generate a uniformly shuffled copy of a `List` using Fisher-Yates.
 	shuffle : List(a) -> Generator(List(a))
-	shuffle = |items| Core.shuffle_with(items, below)
+	shuffle = |items| Core.shuffle_with(items, below_step)
 
 	## A `Generator` that produces `True` or `False` with equal probability.
 	bool : Generator(Bool)
@@ -113,46 +113,80 @@ Xoshiro :: [].{
 	## A `Generator` for the full range of 8-bit unsigned integers.
 	u8 : Generator(U8)
 	u8 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_u8_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_u8_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 8-bit unsigned integers between two bounds (inclusive).
 	bounded_u8 : U8, U8 -> Generator(U8)
-	bounded_u8 = |x, y| bounded_u64(x.to_u64(), y.to_u64()) |> map(U64.to_u8_wrap)
+	bounded_u8 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_u64(), y.to_u64())
+		range = (maximum - minimum) + 1
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: (minimum + offset).to_u8_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 8-bit signed integers.
 	i8 : Generator(I8)
 	i8 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_i8_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_i8_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 8-bit signed integers between two bounds (inclusive).
 	bounded_i8 : I8, I8 -> Generator(I8)
-	bounded_i8 = |x, y| bounded_i64(x.to_i64(), y.to_i64()) |> map(I64.to_i8_wrap)
+	bounded_i8 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_i64(), y.to_i64())
+		range = I64.abs_diff(maximum, minimum) + 1
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap().to_i8_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 16-bit unsigned integers.
 	u16 : Generator(U16)
 	u16 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_u16_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_u16_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 16-bit unsigned integers between two bounds (inclusive).
 	bounded_u16 : U16, U16 -> Generator(U16)
-	bounded_u16 = |x, y| bounded_u64(x.to_u64(), y.to_u64()) |> map(U64.to_u16_wrap)
+	bounded_u16 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_u64(), y.to_u64())
+		range = (maximum - minimum) + 1
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: (minimum + offset).to_u16_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 16-bit signed integers.
 	i16 : Generator(I16)
 	i16 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_i16_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_i16_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 16-bit signed integers between two bounds (inclusive).
 	bounded_i16 : I16, I16 -> Generator(I16)
-	bounded_i16 = |x, y| bounded_i64(x.to_i64(), y.to_i64()) |> map(I64.to_i16_wrap)
+	bounded_i16 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_i64(), y.to_i64())
+		range = I64.abs_diff(maximum, minimum) + 1
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap().to_i16_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 32-bit unsigned integers.
 	##
@@ -165,28 +199,51 @@ Xoshiro :: [].{
 
 	## Construct a `Generator` for 32-bit unsigned integers between two bounds (inclusive).
 	bounded_u32 : U32, U32 -> Generator(U32)
-	bounded_u32 = |x, y| bounded_u64(x.to_u64(), y.to_u64()) |> map(U64.to_u32_wrap)
+	bounded_u32 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_u64(), y.to_u64())
+		range = (maximum - minimum) + 1
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: (minimum + offset).to_u32_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 32-bit signed integers.
 	i32 : Generator(I32)
 	i32 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_i32_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_i32_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 32-bit signed integers between two bounds (inclusive).
 	bounded_i32 : I32, I32 -> Generator(I32)
-	bounded_i32 = |x, y| bounded_i64(x.to_i64(), y.to_i64()) |> map(I64.to_i32_wrap)
+	bounded_i32 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_i64(), y.to_i64())
+		range = I64.abs_diff(maximum, minimum) + 1
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap().to_i32_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 64-bit unsigned integers.
 	##
 	## This is the raw xoshiro256++ step that every other generator builds on.
 	u64 : Generator(U64)
 	u64 = |state| {
-		{ s0, s3, .. } = state
+		{ s0, s1, s2, s3 } = state
 		value = rotl(s0.plus_wrap(s3), 23).plus_wrap(s0)
 
-		{ value, state: xoshiro256_update(state) }
+		t = s1.shl_wrap(17)
+		n2 = s2.bitwise_xor(s0)
+		n3 = s3.bitwise_xor(s1)
+		n1 = s1.bitwise_xor(n2)
+		n0 = s0.bitwise_xor(n3)
+
+		{ value, state: State.({ s0: n0, s1: n1, s2: n2.bitwise_xor(t), s3: rotl(n3, 45) }) }
 	}
 
 	## Construct a `Generator` for 64-bit unsigned integers between two bounds (inclusive).
@@ -199,9 +256,9 @@ Xoshiro :: [].{
 			Ok(r) => r
 		}
 
-		|var $state| {
-			{ value: offset, state: $state } = below(range)($state)
-			{ value: minimum + offset, state: $state }
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: minimum + offset, state: next_state }
 		}
 	}
 
@@ -222,10 +279,11 @@ Xoshiro :: [].{
 			Ok(r) => r
 		}
 
-		|var $state| {
-			{ value: offset, state: $state } = below(range)($state)
-			value = minimum.to_u64_wrap().plus_wrap(offset).to_i64_wrap()
-			{ value, state: $state }
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap(), state: next_state }
 		}
 	}
 
@@ -299,47 +357,50 @@ Xoshiro :: [].{
 # - https://prng.di.unimi.it/splitmix64.c
 # A copy of both, plus derived generators, lives in `verification/xoshiro/`.
 
-xoshiro256_update : Xoshiro.State -> Xoshiro.State
-xoshiro256_update = |state| {
-	{ s0, s1, s2, s3 } = state
-	t = s1.shl_wrap(17)
+jump_with : Xoshiro.State, U64, U64, U64, U64 -> Xoshiro.State
+jump_with = |state, w0, w1, w2, w3| {
+	var $s0 = state.s0
+	var $s1 = state.s1
+	var $s2 = state.s2
+	var $s3 = state.s3
+	var $a0 = 0.U64
+	var $a1 = 0.U64
+	var $a2 = 0.U64
+	var $a3 = 0.U64
 
-	n2 = s2.bitwise_xor(s0)
-	n3 = s3.bitwise_xor(s1)
-	n1 = s1.bitwise_xor(n2)
-	n0 = s0.bitwise_xor(n3)
-
-	Xoshiro.State.({ s0: n0, s1: n1, s2: n2.bitwise_xor(t), s3: rotl(n3, 45) })
-}
-
-jump_with : Xoshiro.State, List(U64) -> Xoshiro.State
-jump_with = |state, polynomial| {
-	var $state = state
-	var $acc = { s0: 0, s1: 0, s2: 0, s3: 0 }
-
-	for word in polynomial {
-		for bit in 0.U8..<64 {
-			if word.shr_zf_wrap(bit).bitwise_and(1) == 1 {
-				{ s0, s1, s2, s3 } = $state
-				$acc = {
-					s0: $acc.s0.bitwise_xor(s0),
-					s1: $acc.s1.bitwise_xor(s1),
-					s2: $acc.s2.bitwise_xor(s2),
-					s3: $acc.s3.bitwise_xor(s3),
-				}
+	var $word_idx = 0.U8
+	while $word_idx < 4 {
+		var $word =
+			match $word_idx {
+				0 => w0
+				1 => w1
+				2 => w2
+				_ => w3
 			}
-			$state = xoshiro256_update($state)
+		var $bit = 0.U8
+		while $bit < 64 {
+			if $word.bitwise_and(1) == 1 {
+				$a0 = $a0.bitwise_xor($s0)
+				$a1 = $a1.bitwise_xor($s1)
+				$a2 = $a2.bitwise_xor($s2)
+				$a3 = $a3.bitwise_xor($s3)
+			}
+			t = $s1.shl_wrap(17)
+			n2 = $s2.bitwise_xor($s0)
+			n3 = $s3.bitwise_xor($s1)
+			$s1 = $s1.bitwise_xor(n2)
+			$s0 = $s0.bitwise_xor(n3)
+			$s2 = n2.bitwise_xor(t)
+			$s3 = rotl(n3, 45)
+
+			$word = $word.shr_zf_wrap(1)
+			$bit = $bit + 1
 		}
+		$word_idx = $word_idx + 1
 	}
 
-	Xoshiro.State.($acc)
+	Xoshiro.State.({ s0: $a0, s1: $a1, s2: $a2, s3: $a3 })
 }
-
-jump_polynomial : List(U64)
-jump_polynomial = [0x180e_c6d3_3cfd_0aba, 0xd5a6_1266_f0c9_392c, 0xa958_2618_e03f_c9aa, 0x39ab_dc45_29b1_661c]
-
-long_jump_polynomial : List(U64)
-long_jump_polynomial = [0x76e1_5d3e_fefd_cbbf, 0xc500_4e44_1c52_2fb3, 0x7771_0069_854e_e241, 0x3910_9bb0_2acb_e635]
 
 splitmix64_gamma : U64
 splitmix64_gamma = 0x9e37_79b9_7f4a_7c15
@@ -355,23 +416,26 @@ rotl : U64, U8 -> U64
 rotl = |x, k| x.shl_wrap(k).bitwise_or(x.shr_zf_wrap(64 - k))
 
 # Lemire's nearly-divisionless unbiased range reduction in `[0, range)`.
-below : U64 -> Xoshiro.Generator(U64)
-below = |range|
-	|var $state| {
-		{ value: x, state: $state } = Xoshiro.u64($state)
-		var $m = x.to_u128() * range.to_u128()
+below_step : Xoshiro.State, U64 -> Xoshiro.Generation(U64)
+below_step = |var $state, range| {
+	range_128 = range.to_u128()
+	{ value: x, state: $state } = Xoshiro.u64($state)
+	var $m = x.to_u128() * range_128
 
-		if $m.to_u64_wrap() < range {
-			threshold = Core.negate_wrap_u64(range) % range
+	if $m.to_u64_wrap() < range {
+		threshold = Core.negate_wrap_u64(range) % range
 
-			while $m.to_u64_wrap() < threshold {
-				{ value: retry, state: $state } = Xoshiro.u64($state)
-				$m = retry.to_u128() * range.to_u128()
-			}
+		while $m.to_u64_wrap() < threshold {
+			{ value: retry, state: $state } = Xoshiro.u64($state)
+			$m = retry.to_u128() * range_128
 		}
-
-		{ value: $m.shr_zf_wrap(64).to_u64_wrap(), state: $state }
 	}
+
+	{ value: $m.shr_zf_wrap(64).to_u64_wrap(), state: $state }
+}
+
+below : U64 -> Xoshiro.Generator(U64)
+below = |range| |state| below_step(state, range)
 
 two_pow_neg_53 : F64
 two_pow_neg_53 = F64.from_bits(0x3ca0_0000_0000_0000)

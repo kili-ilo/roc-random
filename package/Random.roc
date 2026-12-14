@@ -521,10 +521,21 @@ Random :: [].{
 	##
 	## Never returns `0.0` or `1.0`, making it safe for logarithms and inverse CDFs.
 	unit_open_f64 : Generator(F64)
-	unit_open_f64 = |state| {
-		{ value: raw, state: next_state } = u64(state)
-		{ value: Core.unit_open_from_u64(raw), state: next_state }
-	}
+	unit_open_f64 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.unit_open_f64(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.unit_open_f64(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.unit_open_f64(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
 	## Standard normal distribution N(0, 1) using one open-interval uniform draw.
 	standard_normal : Generator(F64)
@@ -658,7 +669,23 @@ Random :: [].{
 	## suit = Random.choice("Hearts", ["Diamonds", "Clubs", "Spades"])
 	## ```
 	choice : a, List(a) -> Generator(a)
-	choice = |first, rest| dispatch(Xoshiro.choice(first, rest), Pcg.choice(first, rest), Philox.choice(first, rest))
+	choice = |first, rest| {
+		index_gen = bounded_u64(0, rest.len())
+
+		|state| {
+			{ value: choice_index, state: next_state } = index_gen(state)
+			value =
+				if choice_index == 0 {
+					first
+				} else {
+					match rest.get(choice_index - 1) {
+						Ok(item) => item
+						Err(OutOfBounds) => crash "Random.choice: index out of bounds"
+					}
+				}
+			{ value, state: next_state }
+		}
+	}
 
 	## Choose uniformly from `items`, returning `Err(ListWasEmpty)` if empty.
 	choice_try : List(a) -> Try(Generator(a), [ListWasEmpty])
@@ -956,4 +983,72 @@ expect {
 		and poiv >= 1
 		and binv <= 10
 		and (mv == 1 or mv == 2)
+}
+
+## Front-door generators match Advanced.{Xoshiro, Pcg, Philox} bit for bit.
+expect {
+	rx = Random.init({ seed: 42 })
+	ax = Xoshiro.seed(42)
+	rp = Random.init({ seed: 42, algorithm: Pcg })
+	ap = Pcg.seed(42)
+	rph = Random.init({ seed: 42, algorithm: Philox })
+	aph = Philox.seed(42)
+
+	items = [10.U64, 20, 30, 40, 50]
+	weights = [(1.U64, 0.0), (2, 1.5), (3, 0.0), (4, 3.25), (5, 0.25)]
+	all_pos_weights = [(1.U64, 2.0), (2, 1.5), (3, 4.0), (4, 3.25)]
+
+	x_ok =
+		Random.list(Random.u8, 8)(rx).value == Xoshiro.list(Xoshiro.u8, 8)(ax).value
+			and Random.list(Random.i8, 8)(rx).value == Xoshiro.list(Xoshiro.i8, 8)(ax).value
+			and Random.list(Random.u16, 8)(rx).value == Xoshiro.list(Xoshiro.u16, 8)(ax).value
+			and Random.list(Random.i16, 8)(rx).value == Xoshiro.list(Xoshiro.i16, 8)(ax).value
+			and Random.list(Random.i32, 8)(rx).value == Xoshiro.list(Xoshiro.i32, 8)(ax).value
+			and Random.list(Random.i64, 8)(rx).value == Xoshiro.list(Xoshiro.i64, 8)(ax).value
+			and Random.list(Random.bounded_u8(1, 6), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_u8(1, 6), 16)(ax).value
+			and Random.list(Random.bounded_i8(-10, 10), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_i8(-10, 10), 16)(ax).value
+			and Random.list(Random.bounded_u16(10, 1000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_u16(10, 1000), 16)(ax).value
+			and Random.list(Random.bounded_i16(-500, 500), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_i16(-500, 500), 16)(ax).value
+			and Random.list(Random.bounded_u32(1, 100_000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_u32(1, 100_000), 16)(ax).value
+			and Random.list(Random.bounded_i32(-50_000, 50_000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_i32(-50_000, 50_000), 16)(ax).value
+			and Random.list(Random.bounded_u64(1, 1000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_u64(1, 1000), 16)(ax).value
+			and Random.list(Random.bounded_i64(-1000, 1000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_i64(-1000, 1000), 16)(ax).value
+			and Random.list(Random.unit_open_f64, 8)(rx).value == Xoshiro.list(Xoshiro.unit_open_f64, 8)(ax).value
+			and Random.shuffle(items)(rx).value == Xoshiro.shuffle(items)(ax).value
+			and Random.list(Random.choice(0.U64, items), 16)(rx).value == Xoshiro.list(Xoshiro.choice(0.U64, items), 16)(ax).value
+			and Random.step(rx, Random.choice(99.U64, [])).state == Random.from_xoshiro(Xoshiro.step(ax, Xoshiro.choice(99.U64, [])).state)
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights), 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 0.5), weights), 16)(ax).value
+			and Random.list(Random.choice_weighted((0.U64, 1.0), all_pos_weights), 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 1.0), all_pos_weights), 16)(ax).value
+
+	p_ok =
+		Random.list(Random.bounded_u8(1, 6), 16)(rp).value == Pcg.list(Pcg.bounded_u8(1, 6), 16)(ap).value
+			and Random.list(Random.bounded_i8(-10, 10), 16)(rp).value == Pcg.list(Pcg.bounded_i8(-10, 10), 16)(ap).value
+			and Random.list(Random.bounded_u16(10, 1000), 16)(rp).value == Pcg.list(Pcg.bounded_u16(10, 1000), 16)(ap).value
+			and Random.list(Random.bounded_i16(-500, 500), 16)(rp).value == Pcg.list(Pcg.bounded_i16(-500, 500), 16)(ap).value
+			and Random.list(Random.bounded_u32(1, 100_000), 16)(rp).value == Pcg.list(Pcg.bounded_u32(1, 100_000), 16)(ap).value
+			and Random.list(Random.bounded_i32(-50_000, 50_000), 16)(rp).value == Pcg.list(Pcg.bounded_i32(-50_000, 50_000), 16)(ap).value
+			and Random.list(Random.bounded_u64(1, 1000), 16)(rp).value == Pcg.list(Pcg.bounded_u64(1, 1000), 16)(ap).value
+			and Random.list(Random.bounded_i64(-1000, 1000), 16)(rp).value == Pcg.list(Pcg.bounded_i64(-1000, 1000), 16)(ap).value
+			and Random.list(Random.unit_open_f64, 8)(rp).value == Pcg.list(Pcg.unit_open_f64, 8)(ap).value
+			and Random.shuffle(items)(rp).value == Pcg.shuffle(items)(ap).value
+			and Random.list(Random.choice(0.U64, items), 16)(rp).value == Pcg.list(Pcg.choice(0.U64, items), 16)(ap).value
+			and Random.step(rp, Random.choice(99.U64, [])).state == Random.from_pcg(Pcg.step(ap, Pcg.choice(99.U64, [])).state)
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights), 16)(rp).value == Pcg.list(Pcg.choice_weighted((0.U64, 0.5), weights), 16)(ap).value
+
+	ph_ok =
+		Random.list(Random.bounded_u8(1, 6), 16)(rph).value == Philox.list(Philox.bounded_u8(1, 6), 16)(aph).value
+			and Random.list(Random.bounded_i8(-10, 10), 16)(rph).value == Philox.list(Philox.bounded_i8(-10, 10), 16)(aph).value
+			and Random.list(Random.bounded_u16(10, 1000), 16)(rph).value == Philox.list(Philox.bounded_u16(10, 1000), 16)(aph).value
+			and Random.list(Random.bounded_i16(-500, 500), 16)(rph).value == Philox.list(Philox.bounded_i16(-500, 500), 16)(aph).value
+			and Random.list(Random.bounded_u32(1, 100_000), 16)(rph).value == Philox.list(Philox.bounded_u32(1, 100_000), 16)(aph).value
+			and Random.list(Random.bounded_i32(-50_000, 50_000), 16)(rph).value == Philox.list(Philox.bounded_i32(-50_000, 50_000), 16)(aph).value
+			and Random.list(Random.bounded_u64(1, 1000), 16)(rph).value == Philox.list(Philox.bounded_u64(1, 1000), 16)(aph).value
+			and Random.list(Random.bounded_i64(-1000, 1000), 16)(rph).value == Philox.list(Philox.bounded_i64(-1000, 1000), 16)(aph).value
+			and Random.list(Random.unit_open_f64, 8)(rph).value == Philox.list(Philox.unit_open_f64, 8)(aph).value
+			and Random.shuffle(items)(rph).value == Philox.shuffle(items)(aph).value
+			and Random.list(Random.choice(0.U64, items), 16)(rph).value == Philox.list(Philox.choice(0.U64, items), 16)(aph).value
+			and Random.step(rph, Random.choice(99.U64, [])).state == Random.from_philox(Philox.step(aph, Philox.choice(99.U64, [])).state)
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights), 16)(rph).value == Philox.list(Philox.choice_weighted((0.U64, 0.5), weights), 16)(aph).value
+
+	x_ok and p_ok and ph_ok
 }

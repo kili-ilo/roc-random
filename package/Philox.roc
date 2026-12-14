@@ -158,7 +158,7 @@ Philox :: [].{
 
 	## Generate a uniformly shuffled copy of a `List` using Fisher-Yates.
 	shuffle : List(a) -> Generator(List(a))
-	shuffle = |items| Core.shuffle_with(items, below)
+	shuffle = |items| Core.shuffle_with(items, below_step)
 
 	## A `Generator` that produces `True` or `False` with equal probability.
 	bool : Generator(Bool)
@@ -170,46 +170,80 @@ Philox :: [].{
 	## A `Generator` for the full range of 8-bit unsigned integers.
 	u8 : Generator(U8)
 	u8 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_u8_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_u8_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 8-bit unsigned integers between two bounds (inclusive).
 	bounded_u8 : U8, U8 -> Generator(U8)
-	bounded_u8 = |x, y| bounded_u64(x.to_u64(), y.to_u64()) |> map(U64.to_u8_wrap)
+	bounded_u8 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_u64(), y.to_u64())
+		range = (maximum - minimum) + 1
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: (minimum + offset).to_u8_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 8-bit signed integers.
 	i8 : Generator(I8)
 	i8 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_i8_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_i8_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 8-bit signed integers between two bounds (inclusive).
 	bounded_i8 : I8, I8 -> Generator(I8)
-	bounded_i8 = |x, y| bounded_i64(x.to_i64(), y.to_i64()) |> map(I64.to_i8_wrap)
+	bounded_i8 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_i64(), y.to_i64())
+		range = I64.abs_diff(maximum, minimum) + 1
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap().to_i8_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 16-bit unsigned integers.
 	u16 : Generator(U16)
 	u16 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_u16_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_u16_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 16-bit unsigned integers between two bounds (inclusive).
 	bounded_u16 : U16, U16 -> Generator(U16)
-	bounded_u16 = |x, y| bounded_u64(x.to_u64(), y.to_u64()) |> map(U64.to_u16_wrap)
+	bounded_u16 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_u64(), y.to_u64())
+		range = (maximum - minimum) + 1
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: (minimum + offset).to_u16_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 16-bit signed integers.
 	i16 : Generator(I16)
 	i16 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_i16_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_i16_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 16-bit signed integers between two bounds (inclusive).
 	bounded_i16 : I16, I16 -> Generator(I16)
-	bounded_i16 = |x, y| bounded_i64(x.to_i64(), y.to_i64()) |> map(I64.to_i16_wrap)
+	bounded_i16 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_i64(), y.to_i64())
+		range = I64.abs_diff(maximum, minimum) + 1
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap().to_i16_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 32-bit unsigned integers.
 	##
@@ -222,18 +256,35 @@ Philox :: [].{
 
 	## Construct a `Generator` for 32-bit unsigned integers between two bounds (inclusive).
 	bounded_u32 : U32, U32 -> Generator(U32)
-	bounded_u32 = |x, y| bounded_u64(x.to_u64(), y.to_u64()) |> map(U64.to_u32_wrap)
+	bounded_u32 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_u64(), y.to_u64())
+		range = (maximum - minimum) + 1
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: (minimum + offset).to_u32_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 32-bit signed integers.
 	i32 : Generator(I32)
 	i32 = |state| {
-		{ value, state: next_state } = u32(state)
-		{ value: value.to_i32_wrap(), state: next_state }
+		{ value, state: next_state } = u64(state)
+		{ value: value.shr_zf_wrap(32).to_i32_wrap(), state: next_state }
 	}
 
 	## Construct a `Generator` for 32-bit signed integers between two bounds (inclusive).
 	bounded_i32 : I32, I32 -> Generator(I32)
-	bounded_i32 = |x, y| bounded_i64(x.to_i64(), y.to_i64()) |> map(I64.to_i32_wrap)
+	bounded_i32 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_i64(), y.to_i64())
+		range = I64.abs_diff(maximum, minimum) + 1
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap().to_i32_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 64-bit unsigned integers.
 	##
@@ -261,9 +312,9 @@ Philox :: [].{
 			Ok(r) => r
 		}
 
-		|var $state| {
-			{ value: offset, state: $state } = below(range)($state)
-			{ value: minimum + offset, state: $state }
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: minimum + offset, state: next_state }
 		}
 	}
 
@@ -284,10 +335,11 @@ Philox :: [].{
 			Ok(r) => r
 		}
 
-		|var $state| {
-			{ value: offset, state: $state } = below(range)($state)
-			value = minimum.to_u64_wrap().plus_wrap(offset).to_i64_wrap()
-			{ value, state: $state }
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = below_step(state, range)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap(), state: next_state }
 		}
 	}
 
@@ -355,11 +407,11 @@ Philox :: [].{
 
 # Philox-4x64-10 and SplitMix64 internals --------------------------------------
 
-philox_m0 : U64
-philox_m0 = 0xD2E7_470E_E14C_6C93
+philox_m0_128 : U128
+philox_m0_128 = 0xD2E7_470E_E14C_6C93
 
-philox_m1 : U64
-philox_m1 = 0xCA5A_8263_9512_1157
+philox_m1_128 : U128
+philox_m1_128 = 0xCA5A_8263_9512_1157
 
 philox_w0 : U64
 philox_w0 = 0x9E37_79B9_7F4A_7C15
@@ -367,7 +419,7 @@ philox_w0 = 0x9E37_79B9_7F4A_7C15
 philox_w1 : U64
 philox_w1 = 0xBB67_AE85_84CA_A73B
 
-# Ten Philox-4x64 rounds; the key advances by the Weyl constants before rounds 2..10.
+# Ten Philox-4x64 rounds; the key advances by the Weyl constants after each round.
 philox_rounds : U64, U64, U64, U64, U64, U64 -> (U64, U64, U64, U64)
 philox_rounds = |k0_in, k1_in, c0_in, c1_in, c2_in, c3_in| {
 	var $k0 = k0_in
@@ -379,12 +431,8 @@ philox_rounds = |k0_in, k1_in, c0_in, c1_in, c2_in, c3_in| {
 	var $round = 0.U8
 
 	while $round < 10 {
-		if $round > 0 {
-			$k0 = $k0.plus_wrap(philox_w0)
-			$k1 = $k1.plus_wrap(philox_w1)
-		}
-		p0 = philox_m0.to_u128() * $c0.to_u128()
-		p1 = philox_m1.to_u128() * $c2.to_u128()
+		p0 = philox_m0_128 * $c0.to_u128()
+		p1 = philox_m1_128 * $c2.to_u128()
 		hi0 = p0.shr_zf_wrap(64).to_u64_wrap()
 		lo0 = p0.to_u64_wrap()
 		hi1 = p1.shr_zf_wrap(64).to_u64_wrap()
@@ -395,6 +443,8 @@ philox_rounds = |k0_in, k1_in, c0_in, c1_in, c2_in, c3_in| {
 		$c1 = lo1
 		$c2 = n2
 		$c3 = lo0
+		$k0 = $k0.plus_wrap(philox_w0)
+		$k1 = $k1.plus_wrap(philox_w1)
 		$round = $round + 1
 	}
 
@@ -439,23 +489,26 @@ splitmix64_mix = |x| {
 }
 
 # Lemire's nearly-divisionless unbiased range reduction in `[0, range)`.
-below : U64 -> Philox.Generator(U64)
-below = |range|
-	|var $state| {
-		{ value: x, state: $state } = Philox.u64($state)
-		var $m = x.to_u128() * range.to_u128()
+below_step : Philox.State, U64 -> Philox.Generation(U64)
+below_step = |var $state, range| {
+	range_128 = range.to_u128()
+	{ value: x, state: $state } = Philox.u64($state)
+	var $m = x.to_u128() * range_128
 
-		if $m.to_u64_wrap() < range {
-			threshold = Core.negate_wrap_u64(range) % range
+	if $m.to_u64_wrap() < range {
+		threshold = Core.negate_wrap_u64(range) % range
 
-			while $m.to_u64_wrap() < threshold {
-				{ value: retry, state: $state } = Philox.u64($state)
-				$m = retry.to_u128() * range.to_u128()
-			}
+		while $m.to_u64_wrap() < threshold {
+			{ value: retry, state: $state } = Philox.u64($state)
+			$m = retry.to_u128() * range_128
 		}
-
-		{ value: $m.shr_zf_wrap(64).to_u64_wrap(), state: $state }
 	}
+
+	{ value: $m.shr_zf_wrap(64).to_u64_wrap(), state: $state }
+}
+
+below : U64 -> Philox.Generator(U64)
+below = |range| |state| below_step(state, range)
 
 two_pow_neg_53 : F64
 two_pow_neg_53 = F64.from_bits(0x3ca0_0000_0000_0000)

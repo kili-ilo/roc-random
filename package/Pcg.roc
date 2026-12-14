@@ -113,7 +113,7 @@ Pcg :: [].{
 
 	## Generate a uniformly shuffled copy of a `List` using Fisher-Yates.
 	shuffle : List(a) -> Generator(List(a))
-	shuffle = |items| Core.shuffle_with(items, u64_exclusive_range_unbiased)
+	shuffle = |items| Core.shuffle_with(items, u64_exclusive_range_step)
 
 	## A `Generator` that produces `True` or `False` with equal probability.
 	bool : Generator(Bool)
@@ -131,7 +131,16 @@ Pcg :: [].{
 
 	## Construct a `Generator` for 8-bit unsigned integers between two bounds (inclusive).
 	bounded_u8 : U8, U8 -> Generator(U8)
-	bounded_u8 = |x, y| bounded_u32_helper(x, y) |> map(U32.to_u8_wrap)
+	bounded_u8 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_u32(), y.to_u32())
+		range = (maximum - minimum) + 1
+		threshold = Core.negate_wrap_u32(range) % range
+
+		|state| {
+			{ value: offset, state: next_state } = u32_below_with_threshold(state, range, threshold)
+			{ value: (minimum + offset).to_u8_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 8-bit signed integers.
 	i8 : Generator(I8)
@@ -142,7 +151,17 @@ Pcg :: [].{
 
 	## Construct a `Generator` for 8-bit signed integers between two bounds (inclusive).
 	bounded_i8 : I8, I8 -> Generator(I8)
-	bounded_i8 = |x, y| bounded_i32_helper(x, y) |> map(I32.to_i8_wrap)
+	bounded_i8 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_i32(), y.to_i32())
+		range = I32.abs_diff(maximum, minimum) + 1
+		threshold = Core.negate_wrap_u32(range) % range
+		min_bits = minimum.to_u32_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = u32_below_with_threshold(state, range, threshold)
+			{ value: min_bits.plus_wrap(offset).to_i32_wrap().to_i8_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 16-bit unsigned integers.
 	u16 : Generator(U16)
@@ -153,7 +172,16 @@ Pcg :: [].{
 
 	## Construct a `Generator` for 16-bit unsigned integers between two bounds (inclusive).
 	bounded_u16 : U16, U16 -> Generator(U16)
-	bounded_u16 = |x, y| bounded_u32_helper(x, y) |> map(U32.to_u16_wrap)
+	bounded_u16 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_u32(), y.to_u32())
+		range = (maximum - minimum) + 1
+		threshold = Core.negate_wrap_u32(range) % range
+
+		|state| {
+			{ value: offset, state: next_state } = u32_below_with_threshold(state, range, threshold)
+			{ value: (minimum + offset).to_u16_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 16-bit signed integers.
 	i16 : Generator(I16)
@@ -164,14 +192,27 @@ Pcg :: [].{
 
 	## Construct a `Generator` for 16-bit signed integers between two bounds (inclusive).
 	bounded_i16 : I16, I16 -> Generator(I16)
-	bounded_i16 = |x, y| bounded_i32_helper(x, y) |> map(I32.to_i16_wrap)
+	bounded_i16 = |x, y| {
+		(minimum, maximum) = Core.sort(x.to_i32(), y.to_i32())
+		range = I32.abs_diff(maximum, minimum) + 1
+		threshold = Core.negate_wrap_u32(range) % range
+		min_bits = minimum.to_u32_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = u32_below_with_threshold(state, range, threshold)
+			{ value: min_bits.plus_wrap(offset).to_i32_wrap().to_i16_wrap(), state: next_state }
+		}
+	}
 
 	## A `Generator` for the full range of 32-bit unsigned integers.
 	u32 : Generator(U32)
 	u32 = |state| {
-		value = permute(state)
-		next_state = update(state)
-		{ value, state: next_state }
+		s = state.s
+		rxs_shift_op = s.shr_zf_wrap(28).to_u8_wrap()
+		word = s.bitwise_xor(s.shr_zf_wrap(rxs_shift_op + 4)).times_wrap(default_u32_permute_multiplier)
+		value = word.bitwise_xor(word.shr_zf_wrap(22))
+		next_s = s.times_wrap(default_u32_update_multiplier).plus_wrap(state.update_increment)
+		{ value, state: State.({ s: next_s, update_increment: state.update_increment }) }
 	}
 
 	## Construct a `Generator` for 32-bit unsigned integers between two bounds (inclusive).
@@ -192,10 +233,18 @@ Pcg :: [].{
 	## A `Generator` for the full range of 64-bit unsigned integers.
 	u64 : Generator(U64)
 	u64 = |state| {
-		{ value: hi, state: state2 } = u32(state)
-		{ value: lo, state: state3 } = u32(state2)
+		inc = state.update_increment
+		s0 = state.s
+		r0 = s0.shr_zf_wrap(28).to_u8_wrap()
+		w0 = s0.bitwise_xor(s0.shr_zf_wrap(r0 + 4)).times_wrap(default_u32_permute_multiplier)
+		hi = w0.bitwise_xor(w0.shr_zf_wrap(22))
+		s1 = s0.times_wrap(default_u32_update_multiplier).plus_wrap(inc)
+		r1 = s1.shr_zf_wrap(28).to_u8_wrap()
+		w1 = s1.bitwise_xor(s1.shr_zf_wrap(r1 + 4)).times_wrap(default_u32_permute_multiplier)
+		lo = w1.bitwise_xor(w1.shr_zf_wrap(22))
+		s2 = s1.times_wrap(default_u32_update_multiplier).plus_wrap(inc)
 		value = hi.to_u64().shl_wrap(32).bitwise_or(lo.to_u64())
-		{ value, state: state3 }
+		{ value, state: State.({ s: s2, update_increment: inc }) }
 	}
 
 	## Construct a `Generator` for 64-bit unsigned integers between two bounds (inclusive).
@@ -208,9 +257,11 @@ Pcg :: [].{
 			Ok(r) => r
 		}
 
-		|var $state| {
-			{ value: offset, state: $state } = u64_exclusive_range_unbiased(range)($state)
-			{ value: minimum + offset, state: $state }
+		threshold = Core.negate_wrap_u64(range) % range
+
+		|state| {
+			{ value: offset, state: next_state } = u64_below_with_threshold(state, range, threshold)
+			{ value: minimum + offset, state: next_state }
 		}
 	}
 
@@ -231,10 +282,12 @@ Pcg :: [].{
 			Ok(r) => r
 		}
 
-		|var $state| {
-			{ value: offset, state: $state } = u64_exclusive_range_unbiased(range)($state)
-			value = minimum.to_u64_wrap().plus_wrap(offset).to_i64_wrap()
-			{ value, state: $state }
+		threshold = Core.negate_wrap_u64(range) % range
+		min_bits = minimum.to_u64_wrap()
+
+		|state| {
+			{ value: offset, state: next_state } = u64_below_with_threshold(state, range, threshold)
+			{ value: min_bits.plus_wrap(offset).to_i64_wrap(), state: next_state }
 		}
 	}
 
@@ -248,9 +301,7 @@ Pcg :: [].{
 			{ value: rand, state: next_state } = u32(state)
 			if (!input_is_valid) return { value: lo, state: next_state }
 
-			exponent_bits = F32.to_bits(1.0)
-			mantissa_bits = U32.bitwise_and(rand, 0x007f_ffff)
-			float_1_to_2 = F32.from_bits(U32.bitwise_or(exponent_bits, mantissa_bits))
+			float_1_to_2 = F32.from_bits(U32.bitwise_or(one_f32_bits, U32.bitwise_and(rand, 0x007f_ffff)))
 			ratio = float_1_to_2 - 1.0
 
 			{ value: Core.scale_ratio_f32(lo, hi, ratio), state: next_state }
@@ -267,9 +318,7 @@ Pcg :: [].{
 			{ value: rand, state: next_state } = u64(state)
 			if (!input_is_valid) return { value: lo, state: next_state }
 
-			exponent_bits = F64.to_bits(1.0)
-			mantissa_bits = U64.bitwise_and(rand, 0x000f_ffff_ffff_ffff)
-			float_1_to_2 = F64.from_bits(U64.bitwise_or(exponent_bits, mantissa_bits))
+			float_1_to_2 = F64.from_bits(U64.bitwise_or(one_f64_bits, U64.bitwise_and(rand, 0x000f_ffff_ffff_ffff)))
 			ratio = float_1_to_2 - 1.0
 
 			{ value: Core.scale_ratio_f64(lo, hi, ratio), state: next_state }
@@ -306,31 +355,37 @@ Pcg :: [].{
 
 # PCG internals ----------------------------------------------------------------
 
-u32_exclusive_range_unbiased : U32 -> Pcg.Generator(U32)
-u32_exclusive_range_unbiased = |range|
-	|var $state| {
-		threshold = Core.negate_wrap_u32(range) % range
-
-		while True {
-			{ value: x, state: $state } = Pcg.u32($state)
-			if x >= threshold {
-				return { value: x % range, state: $state }
-			}
+u32_below_with_threshold : Pcg.State, U32, U32 -> Pcg.Generation(U32)
+u32_below_with_threshold = |var $state, range, threshold| {
+	while True {
+		{ value: x, state: $state } = Pcg.u32($state)
+		if x >= threshold {
+			return { value: x % range, state: $state }
 		}
 	}
+}
+
+u64_below_with_threshold : Pcg.State, U64, U64 -> Pcg.Generation(U64)
+u64_below_with_threshold = |var $state, range, threshold| {
+	while True {
+		{ value: x, state: $state } = Pcg.u64($state)
+		if x >= threshold {
+			return { value: x % range, state: $state }
+		}
+	}
+}
+
+u64_exclusive_range_step : Pcg.State, U64 -> Pcg.Generation(U64)
+u64_exclusive_range_step = |state, range| {
+	threshold = Core.negate_wrap_u64(range) % range
+	u64_below_with_threshold(state, range, threshold)
+}
 
 u64_exclusive_range_unbiased : U64 -> Pcg.Generator(U64)
-u64_exclusive_range_unbiased = |range|
-	|var $state| {
-		threshold = Core.negate_wrap_u64(range) % range
-
-		while True {
-			{ value: x, state: $state } = Pcg.u64($state)
-			if x >= threshold {
-				return { value: x % range, state: $state }
-			}
-		}
-	}
+u64_exclusive_range_unbiased = |range| {
+	threshold = Core.negate_wrap_u64(range) % range
+	|state| u64_below_with_threshold(state, range, threshold)
+}
 
 bounded_u32_helper : int, int -> Pcg.Generator(U32) where [int.to_u32 : int -> U32]
 bounded_u32_helper = |x, y| {
@@ -342,9 +397,11 @@ bounded_u32_helper = |x, y| {
 		Err(Overflow) => return Pcg.u32
 	}
 
-	|var $state| {
-		{ value: offset, state: $state } = u32_exclusive_range_unbiased(range)($state)
-		{ value: minimum + offset, state: $state }
+	threshold = Core.negate_wrap_u32(range) % range
+
+	|state| {
+		{ value: offset, state: next_state } = u32_below_with_threshold(state, range, threshold)
+		{ value: minimum + offset, state: next_state }
 	}
 }
 
@@ -358,12 +415,20 @@ bounded_i32_helper = |x, y| {
 		Err(Overflow) => return Pcg.i32
 	}
 
-	|var $state| {
-		{ value: offset, state: $state } = u32_exclusive_range_unbiased(range)($state)
-		value = minimum.to_u32_wrap().plus_wrap(offset).to_i32_wrap()
-		{ value, state: $state }
+	threshold = Core.negate_wrap_u32(range) % range
+	min_bits = minimum.to_u32_wrap()
+
+	|state| {
+		{ value: offset, state: next_state } = u32_below_with_threshold(state, range, threshold)
+		{ value: min_bits.plus_wrap(offset).to_i32_wrap(), state: next_state }
 	}
 }
+
+one_f32_bits : U32
+one_f32_bits = 0x3f80_0000
+
+one_f64_bits : U64
+one_f64_bits = 0x3ff0_0000_0000_0000
 
 default_u32_permute_multiplier = 277_803_737
 
@@ -371,40 +436,11 @@ default_u32_update_increment = 2_891_336_453
 
 default_u32_update_multiplier = 747_796_405
 
-permute : Pcg.State -> U32
-permute = |state| pcg_rxs_m_xs(state.s)
-
-pcg_rxs_m_xs : U32 -> U32
-pcg_rxs_m_xs = |state| {
-	output_bitcount = 32
-	state_bitcount = 32
-	rxs_op_bitcount = 4
-
-	rxs_shift_op =
-		state
-			.shr_zf_wrap(state_bitcount - rxs_op_bitcount)
-			.to_u8_wrap()
-
-	first_xor_shift_amount = rxs_shift_op + rxs_op_bitcount
-	final_xor_shift_amount = ((2 * output_bitcount) + 2) // 3
-
-	state
-		|> xor_shift(first_xor_shift_amount)
-		|> mul_wrap_u32(default_u32_permute_multiplier)
-		|> xor_shift(final_xor_shift_amount)
-}
-
-pcg_step : U32, U32, U32 -> U32
-pcg_step = |state, multiplier, increment| add_wrap_u32(mul_wrap_u32(state, multiplier), increment)
-
 update : Pcg.State -> Pcg.State
 update = |state| {
-	next_s = pcg_step(state.s, default_u32_update_multiplier, state.update_increment)
+	next_s = state.s.times_wrap(default_u32_update_multiplier).plus_wrap(state.update_increment)
 	{ ..state, s: next_s }
 }
-
-xor_shift : U32, U8 -> U32
-xor_shift = |value, shift_amount| value.bitwise_xor(value.shr_zf_wrap(shift_amount))
 
 add_wrap_u32 : U32, U32 -> U32
 add_wrap_u32 = |a, b| a.plus_wrap(b)

@@ -52,18 +52,20 @@ Core :: [].{
 			{ value: $result, state: $state }
 		}
 
-	shuffle_with : List(a), (U64 -> Generator(state, U64)) -> Generator(state, List(a))
-	shuffle_with = |items, below|
+	shuffle_with : List(a), (state, U64 -> Generation(state, U64)) -> Generator(state, List(a))
+	shuffle_with = |items, below_step|
 		|var $state| {
 			if (items.len() < 2) return { value: items, state: $state }
 
 			var $items = items
-			for i in (1..<items.len()).iter_rev() {
-				{ value: choice_i, state: $state } = below(i + 1)($state)
-				$items = match $items.swap(i, choice_i) {
+			var $i = items.len() - 1
+			while $i > 0 {
+				{ value: choice_i, state: $state } = below_step($state, $i + 1)
+				$items = match $items.swap($i, choice_i) {
 					Ok(swapped) => swapped
 					Err(_) => crash "Core.shuffle_with: swap index out of bounds"
 				}
+				$i = $i - 1
 			}
 
 			{ value: $items, state: $state }
@@ -71,21 +73,21 @@ Core :: [].{
 
 	choice_with : a, List(a), (U64 -> Generator(state, U64)) -> Generator(state, a)
 	choice_with = |first, rest, below| {
-		num_choices = 1 + rest.len()
+		index_gen = below(1 + rest.len())
 
-		below(num_choices)
-			|> map(
-				|choice_index| {
-					if choice_index == 0 {
-						first
-					} else {
-						match rest.get(choice_index - 1) {
-							Ok(item) => item
-							Err(OutOfBounds) => crash "Core.choice_with: index out of bounds"
-						}
+		|state| {
+			{ value: choice_index, state: next_state } = index_gen(state)
+			value =
+				if choice_index == 0 {
+					first
+				} else {
+					match rest.get(choice_index - 1) {
+						Ok(item) => item
+						Err(OutOfBounds) => crash "Core.choice_with: index out of bounds"
 					}
-				},
-			)
+				}
+			{ value, state: next_state }
+		}
 	}
 
 	choice_try_with : List(a), (U64 -> Generator(state, U64)) -> Try(Generator(state, a), [ListWasEmpty])
@@ -97,61 +99,77 @@ Core :: [].{
 
 	choice_weighted_with : (a, F64), List((a, F64)), (F64, F64 -> Generator(state, F64)), (U64 -> Generator(state, U64)) -> Generator(state, a)
 	choice_weighted_with = |first, rest, make_f64, below| {
-		validate_weight = |weight| {
-			expect weight.is_finite() and weight >= 0.0
-			if (weight.is_finite() and weight > 0.0) weight else 0.0
-		}
-
-		var $items = List.with_capacity(1 + rest.len())
-		var $weights = List.with_capacity(1 + rest.len())
 		var $total_weight = 0.0
+		var $pos_count = 0.U64
 
-		first_weight = validate_weight(first.1)
-		if first_weight > 0.0 {
-			$items = $items.append(first.0)
-			$weights = $weights.append(first_weight)
+		first_weight = first.1
+		expect first_weight.is_finite() and first_weight >= 0.0
+		first_pos = first_weight.is_finite() and first_weight > 0.0
+		if first_pos {
 			$total_weight = first_weight
+			$pos_count = 1
 		}
 
-		for (item, raw_weight) in rest {
-			weight = validate_weight(raw_weight)
-			if weight > 0.0 {
-				$items = $items.append(item)
-				$weights = $weights.append(weight)
-				$total_weight = $total_weight + weight
+		for (_, raw_weight) in rest {
+			expect raw_weight.is_finite() and raw_weight >= 0.0
+			if raw_weight.is_finite() and raw_weight > 0.0 {
+				$total_weight = $total_weight + raw_weight
+				$pos_count = $pos_count + 1
 			}
 		}
 
-		if !($total_weight.is_finite() and $total_weight > 0.0) {
+		if !($total_weight.is_finite() and $total_weight > 0.0) or $pos_count == 0 {
 			return choice_with(first.0, rest.map(|(item, _)| item), below)
 		}
 
-		items = $items
 		total_weight = $total_weight
-		count = $weights.len()
+		count = $pos_count
 
+		var $items = List.with_capacity(count)
 		var $cum = List.with_capacity(count)
 		var $running = 0.0
-		var $index = 0.U64
-		for weight in $weights {
-			$running = $running + weight
-			$index = $index + 1
-			entry = if ($index == count) 1.0 else $running / total_weight
-			$cum = $cum.append(entry)
+
+		if count == 1 + rest.len() {
+			$items = $items.append(first.0)
+			$running = first_weight
+			$cum = $cum.append($running / total_weight)
+
+			for (item, raw_weight) in rest {
+				$items = $items.append(item)
+				$running = $running + raw_weight
+				$cum = $cum.append($running / total_weight)
+			}
+		} else {
+			if first_pos {
+				$items = $items.append(first.0)
+				$running = first_weight
+				$cum = $cum.append($running / total_weight)
+			}
+
+			for (item, raw_weight) in rest {
+				if raw_weight.is_finite() and raw_weight > 0.0 {
+					$items = $items.append(item)
+					$running = $running + raw_weight
+					$cum = $cum.append($running / total_weight)
+				}
+			}
 		}
 
-		cum = $cum
+		$cum = $cum.set(count - 1, 1.0) ?? $cum
 
-		make_f64(0.0, 1.0)
-			|> map(
-				|u| {
-					picked = upper_bound_f64(cum, u)
-					match items.get(picked) {
-						Ok(item) => item
-						Err(OutOfBounds) => crash "Core.choice_weighted_with: index out of bounds"
-					}
-				},
-			)
+		items = $items
+		cum = $cum
+		unit_gen = make_f64(0.0, 1.0)
+
+		|state| {
+			{ value: u, state: next_state } = unit_gen(state)
+			picked = upper_bound_f64(cum, u)
+			value = match items.get(picked) {
+				Ok(item) => item
+				Err(OutOfBounds) => crash "Core.choice_weighted_with: index out of bounds"
+			}
+			{ value, state: next_state }
+		}
 	}
 
 	choice_weighted_try_with : List((a, F64)), (F64, F64 -> Generator(state, F64)), (U64 -> Generator(state, U64)) -> Try(Generator(state, a), [ListWasEmpty])
