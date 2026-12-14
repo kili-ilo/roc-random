@@ -12,6 +12,7 @@ import Core
 ##
 ## first = Pcg.list(Pcg.u32, 3)(Pcg.seed(42))
 ## replay = Pcg.list(Pcg.u32, 3)(first.state.rewind(3))
+## expect replay == first
 ## ```
 ##
 ## Based on [PCG: A Family of Simple Fast Space-Efficient Statistically Good
@@ -29,12 +30,30 @@ Pcg :: [].{
 
 	## Internal 32-bit state and sequence increment for PCG generators.
 	State :: { s : U32, update_increment : U32 }.{
+
+		## Compare two states with `==`. Equal states replay the same draws.
+		##
+		## ```roc
+		## first = Pcg.seed(42)
+		## expect first == first.fast_forward(5).rewind(5)
+		## ```
 		is_eq : _
+
+		## Use states as keys in a `Dict` or members of a `Set`.
+		##
+		## ```roc
+		## first = Pcg.seed(42)
+		## seen = Set.from_list([first, Pcg.step(first, Pcg.u32).state])
+		## expect seen.len() == 2
+		## ```
 		to_hash : _
 
-		## Manually step the random state forward by `delta` steps in O(log delta) time.
+		## Advance by `delta` 32-bit words in `O(log delta)` time.
+		## Positions wrap after 2^32 steps.
 		##
-		## The sequence has a period of 2^32 steps and wraps around after that.
+		## ```roc
+		## after_ten_words = Pcg.seed(42).fast_forward(10)
+		## ```
 		fast_forward : State, U32 -> State
 		fast_forward = |state, var $delta| {
 			var $acc_mult = 1.U32
@@ -56,22 +75,37 @@ Pcg :: [].{
 			{ ..state, s: next_s }
 		}
 
-		## Manually step the random state backward by `delta` steps.
+		## Move back by `delta` 32-bit words in `O(log delta)` time.
+		## To replay one `u64` draw, rewind two steps.
+		##
+		## ```roc
+		## draw = Pcg.step(Pcg.seed(42), Pcg.u64)
+		## replay = Pcg.step(draw.state.rewind(2), Pcg.u64)
+		## expect replay == draw
+		## ```
 		rewind : State, U32 -> State
 		rewind = |state, delta| state.fast_forward(Core.negate_wrap_u32(delta))
 	}
 
 	## Construct an initial `State` from a `U32` seed using the default sequence ID.
+	##
+	## ```roc
+	## initial = Pcg.seed(42)
+	## ```
 	seed : U32 -> State
 	seed = |initial_seed| {
 		default_sequence_id = U32.shr_zf_wrap(default_u32_update_increment, 1)
 		seed_variant(initial_seed, default_sequence_id)
 	}
 
-	## Construct a specific sequence variant of a PCG `State`.
+	## Start a PCG sequence from a seed and the low 31 bits of an ID.
+	## Distinct variants can still share output bits. For example, with
+	## the same seed, IDs 0 and 2^30 match on every other 32-bit draw.
+	## For parallel workers, consider numbered Philox streams.
 	##
-	## States with different sequence IDs (modulo 2^31) produce distinct sequences
-	## even from the same starting seed.
+	## ```roc
+	## state = Pcg.seed_variant(42, 7)
+	## ```
 	seed_variant : U32, U32 -> State
 	seed_variant = |initial_seed, sequence_id| {
 		# Ensure `update_increment` is odd, shifting `sequence_id` and discarding its MSB.
@@ -83,39 +117,79 @@ Pcg :: [].{
 		update($seed)
 	}
 
-	## Generate a `Generation` from a state.
+	## Draw a value and return it with the updated state.
+	##
+	## ```roc
+	## die = Pcg.bounded_u8(1, 6)
+	## { value: roll, state: after_roll } = Pcg.step(Pcg.seed(42), die)
+	## ```
 	step : State, Generator(value) -> Generation(value)
 	step = Core.step
 
-	## Generate a new `Generation` from a previous `Generation`'s state.
+	## Continue from the state returned by the previous draw.
+	##
+	## ```roc
+	## first = Pcg.step(Pcg.seed(42), Pcg.bool)
+	## second = Pcg.next(first, Pcg.bounded_u8(1, 6))
+	## ```
 	next : Generation(_), Generator(value) -> Generation(value)
 	next = Core.next
 
-	## Create a `Generator` that always returns the same value.
+	## Return a fixed value and leave the state unchanged.
+	##
+	## ```roc
+	## no_rain = Pcg.static(0.0)
+	## ```
 	static : value -> Generator(value)
 	static = Core.static
 
-	## Map over the value of a `Generator`.
+	## Transform a draw without consuming extra random values.
+	##
+	## ```roc
+	## percent = Pcg.map(Pcg.bounded_u8(0, 100), |n| "${n.to_str()}%")
+	## ```
 	map : Generator(a), (a -> b) -> Generator(b)
 	map = Core.map
 
-	## Compose two `Generator`s into a single `Generator` (supports record builders).
+	## Draw twice in order, then combine the results.
+	##
+	## ```roc
+	## die = Pcg.bounded_u8(1, 6)
+	## total = Pcg.map2(die, die, |a, b| a + b)
+	## ```
 	map2 : Generator(a), Generator(b), (a, b -> c) -> Generator(c)
 	map2 = Core.map2
 
-	## Chain one `Generator` into another that depends on the first value.
+	## Use the first draw to choose the next generator.
+	##
+	## ```roc
+	## length = Pcg.bounded_u64(1, 10)
+	## bytes = Pcg.chain(length, |n| Pcg.list(Pcg.u8, n))
+	## ```
 	chain : Generator(a), (a -> Generator(b)) -> Generator(b)
 	chain = Core.chain
 
 	## Generate a list of `length` random values.
+	##
+	## ```roc
+	## five_dice = Pcg.list(Pcg.bounded_u8(1, 6), 5)
+	## ```
 	list : Generator(a), U64 -> Generator(List(a))
 	list = Core.list
 
 	## Generate a uniformly shuffled copy of a `List` using Fisher-Yates.
+	##
+	## ```roc
+	## order = Pcg.shuffle(["Ada", "Bo", "Cy"])
+	## ```
 	shuffle : List(a) -> Generator(List(a))
 	shuffle = |items| Core.shuffle_with(items, u64_exclusive_range_step)
 
 	## A `Generator` that produces `True` or `False` with equal probability.
+	##
+	## ```roc
+	## heads = Pcg.step(Pcg.seed(42), Pcg.bool).value
+	## ```
 	bool : Generator(Bool)
 	bool = |state| {
 		{ value, state: next_state } = u32(state)
@@ -123,6 +197,10 @@ Pcg :: [].{
 	}
 
 	## A `Generator` for the full range of 8-bit unsigned integers.
+	##
+	## ```roc
+	## red = Pcg.step(Pcg.seed(42), Pcg.u8).value
+	## ```
 	u8 : Generator(U8)
 	u8 = |state| {
 		{ value, state: next_state } = u32(state)
@@ -130,6 +208,10 @@ Pcg :: [].{
 	}
 
 	## Construct a `Generator` for 8-bit unsigned integers between two bounds (inclusive).
+	##
+	## ```roc
+	## die = Pcg.bounded_u8(1, 6)
+	## ```
 	bounded_u8 : U8, U8 -> Generator(U8)
 	bounded_u8 = |x, y| {
 		(minimum, maximum) = Core.sort(x.to_u32(), y.to_u32())
@@ -143,6 +225,10 @@ Pcg :: [].{
 	}
 
 	## A `Generator` for the full range of 8-bit signed integers.
+	##
+	## ```roc
+	## offset = Pcg.step(Pcg.seed(42), Pcg.i8).value
+	## ```
 	i8 : Generator(I8)
 	i8 = |state| {
 		{ value, state: next_state } = u32(state)
@@ -150,6 +236,10 @@ Pcg :: [].{
 	}
 
 	## Construct a `Generator` for 8-bit signed integers between two bounds (inclusive).
+	##
+	## ```roc
+	## shift = Pcg.bounded_i8(-5, 5)
+	## ```
 	bounded_i8 : I8, I8 -> Generator(I8)
 	bounded_i8 = |x, y| {
 		(minimum, maximum) = Core.sort(x.to_i32(), y.to_i32())
@@ -164,6 +254,10 @@ Pcg :: [].{
 	}
 
 	## A `Generator` for the full range of 16-bit unsigned integers.
+	##
+	## ```roc
+	## word = Pcg.step(Pcg.seed(42), Pcg.u16).value
+	## ```
 	u16 : Generator(U16)
 	u16 = |state| {
 		{ value, state: next_state } = u32(state)
@@ -171,6 +265,10 @@ Pcg :: [].{
 	}
 
 	## Construct a `Generator` for 16-bit unsigned integers between two bounds (inclusive).
+	##
+	## ```roc
+	## port = Pcg.bounded_u16(8000, 9000)
+	## ```
 	bounded_u16 : U16, U16 -> Generator(U16)
 	bounded_u16 = |x, y| {
 		(minimum, maximum) = Core.sort(x.to_u32(), y.to_u32())
@@ -184,6 +282,10 @@ Pcg :: [].{
 	}
 
 	## A `Generator` for the full range of 16-bit signed integers.
+	##
+	## ```roc
+	## amplitude = Pcg.step(Pcg.seed(42), Pcg.i16).value
+	## ```
 	i16 : Generator(I16)
 	i16 = |state| {
 		{ value, state: next_state } = u32(state)
@@ -191,6 +293,10 @@ Pcg :: [].{
 	}
 
 	## Construct a `Generator` for 16-bit signed integers between two bounds (inclusive).
+	##
+	## ```roc
+	## sample = Pcg.bounded_i16(-1000, 1000)
+	## ```
 	bounded_i16 : I16, I16 -> Generator(I16)
 	bounded_i16 = |x, y| {
 		(minimum, maximum) = Core.sort(x.to_i32(), y.to_i32())
@@ -205,6 +311,10 @@ Pcg :: [].{
 	}
 
 	## A `Generator` for the full range of 32-bit unsigned integers.
+	##
+	## ```roc
+	## pixel = Pcg.step(Pcg.seed(42), Pcg.u32).value
+	## ```
 	u32 : Generator(U32)
 	u32 = |state| {
 		s = state.s
@@ -216,10 +326,18 @@ Pcg :: [].{
 	}
 
 	## Construct a `Generator` for 32-bit unsigned integers between two bounds (inclusive).
+	##
+	## ```roc
+	## score = Pcg.bounded_u32(25, 75)
+	## ```
 	bounded_u32 : U32, U32 -> Generator(U32)
 	bounded_u32 = |x, y| bounded_u32_helper(x, y)
 
 	## A `Generator` for the full range of 32-bit signed integers.
+	##
+	## ```roc
+	## position = Pcg.step(Pcg.seed(42), Pcg.i32).value
+	## ```
 	i32 : Generator(I32)
 	i32 = |state| {
 		{ value, state: next_state } = u32(state)
@@ -227,10 +345,20 @@ Pcg :: [].{
 	}
 
 	## Construct a `Generator` for 32-bit signed integers between two bounds (inclusive).
+	##
+	## ```roc
+	## coordinate = Pcg.bounded_i32(-100, 100)
+	## ```
 	bounded_i32 : I32, I32 -> Generator(I32)
 	bounded_i32 = |x, y| bounded_i32_helper(x, y)
 
-	## A `Generator` for the full range of 64-bit unsigned integers.
+	## Join two successive 32-bit words, high word first. A fixed PCG
+	## variant has only 2^32 positions, so consecutive `u64` draws
+	## repeat after 2^31 draws.
+	##
+	## ```roc
+	## seed = Pcg.step(Pcg.seed(42), Pcg.u64).value
+	## ```
 	u64 : Generator(U64)
 	u64 = |state| {
 		inc = state.update_increment
@@ -248,6 +376,10 @@ Pcg :: [].{
 	}
 
 	## Construct a `Generator` for 64-bit unsigned integers between two bounds (inclusive).
+	##
+	## ```roc
+	## index = Pcg.bounded_u64(0, 9999)
+	## ```
 	bounded_u64 : U64, U64 -> Generator(U64)
 	bounded_u64 = |x, y| {
 		(minimum, maximum) = Core.sort(x, y)
@@ -265,7 +397,12 @@ Pcg :: [].{
 		}
 	}
 
-	## A `Generator` for the full range of 64-bit signed integers.
+	## Interpret the two words from `u64` as one signed integer.
+	## Consecutive `i64` draws repeat after 2^31 draws.
+	##
+	## ```roc
+	## delta = Pcg.step(Pcg.seed(42), Pcg.i64).value
+	## ```
 	i64 : Generator(I64)
 	i64 = |state| {
 		{ value, state: next_state } = u64(state)
@@ -273,6 +410,10 @@ Pcg :: [].{
 	}
 
 	## Construct a `Generator` for 64-bit signed integers between two bounds (inclusive).
+	##
+	## ```roc
+	## time_offset = Pcg.bounded_i64(-5000, 5000)
+	## ```
 	bounded_i64 : I64, I64 -> Generator(I64)
 	bounded_i64 = |x, y| {
 		(minimum, maximum) = Core.sort(x, y)
@@ -292,6 +433,10 @@ Pcg :: [].{
 	}
 
 	## `Generator` for an `F32` in `[lo, hi)` (excluding `hi`).
+	##
+	## ```roc
+	## opacity = Pcg.f32(0.0, 1.0)
+	## ```
 	f32 : F32, F32 -> Generator(F32)
 	f32 = |lo, hi| {
 		input_is_valid = Core.is_valid_f32_bounds(lo, hi)
@@ -309,6 +454,10 @@ Pcg :: [].{
 	}
 
 	## `Generator` for an `F64` in `[lo, hi)` (excluding `hi`).
+	##
+	## ```roc
+	## angle = Pcg.f64(0.0, 360.0)
+	## ```
 	f64 : F64, F64 -> Generator(F64)
 	f64 = |lo, hi| {
 		input_is_valid = Core.is_valid_f64_bounds(lo, hi)
@@ -330,6 +479,10 @@ Pcg :: [].{
 	##
 	## Pass this to `Random.Advanced.Distributions.*` to sample non-uniform
 	## distributions directly on `Pcg.State`.
+	##
+	## ```roc
+	## probability = Pcg.step(Pcg.seed(42), Pcg.unit_open_f64).value
+	## ```
 	unit_open_f64 : Generator(F64)
 	unit_open_f64 = |state| {
 		{ value: raw, state: next_state } = u64(state)
@@ -337,18 +490,37 @@ Pcg :: [].{
 	}
 
 	## Randomly choose from a non-empty collection of items.
+	##
+	## ```roc
+	## suit = Pcg.choice("Hearts", ["Diamonds", "Clubs", "Spades"])
+	## ```
 	choice : a, List(a) -> Generator(a)
 	choice = |first, rest| Core.choice_with(first, rest, u64_exclusive_range_unbiased)
 
 	## Randomly choose an item from a `List`, returning `Err(ListWasEmpty)` if empty.
+	##
+	## ```roc
+	## player = Pcg.choice_try(["Ada", "Bo", "Cy"])?
+	## ```
 	choice_try : List(a) -> Try(Generator(a), [ListWasEmpty])
 	choice_try = |items| Core.choice_try_with(items, u64_exclusive_range_unbiased)
 
 	## Randomly choose from a non-empty collection of weighted items.
+	## All-zero weights give uniform choice. Positive infinities give uniform
+	## choice among those entries. Negative and NaN weights crash.
+	##
+	## ```roc
+	## rarity = Pcg.choice_weighted(("Common", 7.0), [("Rare", 1.0)])
+	## ```
 	choice_weighted : (a, F64), List((a, F64)) -> Generator(a)
 	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, f64, u64_exclusive_range_unbiased)
 
 	## Randomly choose from a list of weighted items, returning `Err(ListWasEmpty)` if empty.
+	## The same weight rules as `choice_weighted` apply.
+	##
+	## ```roc
+	## terrain = Pcg.choice_weighted_try([("Water", 7.0), ("Land", 3.0)])?
+	## ```
 	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty])
 	choice_weighted_try = |items| Core.choice_weighted_try_with(items, f64, u64_exclusive_range_unbiased)
 }

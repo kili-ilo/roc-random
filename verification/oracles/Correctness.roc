@@ -77,8 +77,34 @@ check_bounded_pair = |state, a, b, make_gen, label| {
 	}
 }
 
+# With width greater than half the word space, exactly one full interval
+# fits. The prefix to discard is highest - hi, independently of the
+# wraparound remainder calculation in the implementation.
+pcg_rejection_matches = |state, hi, highest, raw, bounded| {
+	actual = Random.step(state, bounded(0, hi))
+	var $draw = Random.step(state, raw)
+	while $draw.value < highest - hi {
+		$draw = Random.step($draw.state, raw)
+	}
+	actual.state == $draw.state and actual.value == $draw.value % (hi + 1)
+}
+
+check_pcg_rejection = |seed, offset| {
+	state = Random.init({ seed, algorithm: Pcg })
+	hi32 = 0x8000_0000.U32 + offset.to_u32_wrap().bitwise_and(0x3fff_ffff)
+	hi64 = 0x8000_0000_0000_0000.U64 + offset.bitwise_and(0x3fff_ffff_ffff_ffff)
+	pcg_rejection_matches(state, hi32, U32.highest, Random.u32, Random.bounded_u32)
+		and pcg_rejection_matches(state, hi64, U64.highest, Random.u64, Random.bounded_u64)
+}
+
+# Seed zero discards three words at both widths before accepting the fourth.
+expect check_pcg_rejection(0.U64, 0.U64)
+
 check_bounded_integers : BoundedInput -> Fuzz.Outcome
 check_bounded_integers = |input| {
+	if !check_pcg_rejection(input.seed, input.a_u64) {
+		crash "PCG bounded value or state diverged from raw rejection sampling"
+	}
 	for algorithm in [Xoshiro, Pcg, Philox] {
 		state = Random.init({ seed: input.seed, algorithm })
 
@@ -162,29 +188,48 @@ FloatInput : {
 
 float_input_gen : Fuzz.Generator(FloatInput)
 float_input_gen = {
-	seed: Fuzz.u64,
 	a32_bits: Fuzz.u32,
 	b32_bits: Fuzz.u32,
 	a64_bits: Fuzz.u64,
 	b64_bits: Fuzz.u64,
+	seed: Fuzz.u64,
 }.Fuzz
 
-check_float_bounds : FloatInput -> Fuzz.Outcome
-check_float_bounds = |input| {
-	raw_a32 = F32.from_bits(input.a32_bits)
-	raw_b32 = F32.from_bits(input.b32_bits)
-	raw_a64 = F64.from_bits(input.a64_bits)
-	raw_b64 = F64.from_bits(input.b64_bits)
+# Make each pair finite and distinct, even for short, zero-padded fuzz inputs.
+# Clear one exponent bit on NaNs/infinities. Flipping the low mantissa bit
+# gives a neighbour of equal endpoints, including +0 and -0.
+finite32 : U32 -> F32
+finite32 = |bits| {
+	x = F32.from_bits(bits)
+	if (x.is_finite()) x else F32.from_bits(bits.bitwise_xor(0x0080_0000))
+}
 
-	if !(raw_a32.is_finite() and raw_b32.is_finite() and raw_a32 != raw_b32) {
-		return Fuzz.reject
-	}
-	if !(raw_a64.is_finite() and raw_b64.is_finite() and raw_a64 != raw_b64) {
-		return Fuzz.reject
-	}
+finite64 : U64 -> F64
+finite64 = |bits| {
+	x = F64.from_bits(bits)
+	if (x.is_finite()) x else F64.from_bits(bits.bitwise_xor(0x0010_0000_0000_0000))
+}
 
-	(lo32, hi32) = if (raw_a32 < raw_b32) (raw_a32, raw_b32) else (raw_b32, raw_a32)
-	(lo64, hi64) = if (raw_a64 < raw_b64) (raw_a64, raw_b64) else (raw_b64, raw_a64)
+check_float_bounds! : FloatInput => Fuzz.Outcome
+check_float_bounds! = |input| {
+	a32 = finite32(input.a32_bits)
+	b32 = finite32(input.b32_bits)
+	a64 = finite64(input.a64_bits)
+	b64 = finite64(input.b64_bits)
+	end32 = if (a32 == b32) F32.from_bits(a32.to_bits().bitwise_xor(1)) else b32
+	end64 = if (a64 == b64) F64.from_bits(a64.to_bits().bitwise_xor(1)) else b64
+	(lo32, hi32) = if (a32 < end32) (a32, end32) else (end32, a32)
+	(lo64, hi64) = if (a64 < end64) (a64, end64) else (end64, a64)
+
+	if hi32 == 0.0 and hi64 == 0.0 {
+		Star.mark!("zero upper bound")
+	}
+	if !(hi32 - lo32).is_finite() and !(hi64 - lo64).is_finite() {
+		Star.mark!("overflowing spans")
+	}
+	if lo32.to_bits().plus_wrap(1) == hi32.to_bits() and lo64.to_bits().plus_wrap(1) == hi64.to_bits() {
+		Star.mark!("adjacent positive endpoints")
+	}
 
 	for algorithm in [Xoshiro, Pcg, Philox] {
 		var $state = Random.init({ seed: input.seed, algorithm })
@@ -206,9 +251,14 @@ check_float_bounds = |input| {
 }
 
 float_bounds_target : Target
-float_bounds_target = Fuzz.target_with({
+float_bounds_target = Fuzz.target_with!({
 	name: "float-half-open-bounds",
 	examples: [
+		Fuzz.example({
+			name: "negative-subnormal-to-zero",
+			revision: "1",
+			make: || { seed: 42, a32_bits: 0x8000_0001, b32_bits: 0, a64_bits: 0x8000_0000_0000_0001, b64_bits: 0 },
+		}),
 		Fuzz.example({
 			name: "unit-interval",
 			revision: "1",
@@ -244,9 +294,9 @@ float_bounds_target = Fuzz.target_with({
 		}),
 	],
 	generator: float_input_gen,
-	test: check_float_bounds,
+	test!: check_float_bounds!,
 	show: Str.inspect,
-})
+}).with_goals(["zero upper bound", "overflowing spans", "adjacent positive endpoints"])
 
 # 3. Shuffle permutation & no-leak oracle --------------------------------------
 
@@ -454,6 +504,18 @@ check_choice = |input| {
 				crash "choice_weighted selected a zero-weight item"
 			}
 		}
+
+		# Equal weights give an exact 1/2 split even at the ends of the
+		# exponent range. Feed the same state to an independent threshold.
+		draw = Random.step(state, Random.f64(0.0, 1.0))
+		expected = if (draw.value < 0.5) A else B
+		scale_bits = input.seed.bitwise_and(0x7fff_ffff_ffff_ffff).bitwise_or(1)
+		for w in [F64.from_bits(1), 1e-300, 1.0, finite64(scale_bits), 1e308, F64.highest, F64.infinity] {
+			gen = Random.choice_weighted((A, w), [(Zero, 0.0), (B, w), (Zero, 0.0)])
+			if Random.step(state, gen) != { value: expected, state: draw.state } {
+				crash "choice_weighted failed scale invariance at w=${w.to_str()}"
+			}
+		}
 	}
 
 	Fuzz.keep
@@ -554,6 +616,28 @@ check_parity_and_allocs! = |input| {
 		crash "Philox next_stream returned identical state"
 	}
 
+	# Exercise related stream IDs, including the zero branch, all high bits,
+	# and the independent PCG state domain (63 bits, 31 variant bits).
+	for algorithm in [Xoshiro, Pcg, Philox] {
+		limit = match algorithm {
+			Pcg => 0x7fff_ffff_ffff_ffff.U64
+			_ => U64.highest
+		}
+		stream = input.stream.bitwise_and(limit)
+		base = Random.init({ seed: input.seed, algorithm, stream })
+		flip = (1.U64).shl_wrap(input.seed.to_u8_wrap() % 64)
+		for mask in [flip, 0x8000_0000, 0x1_0000_0000, stream, limit] {
+			other = stream.bitwise_xor(mask).bitwise_and(limit)
+			if stream != other and base == Random.init({ seed: input.seed, algorithm, stream: other }) {
+				crash "${Str.inspect(algorithm)} stream collision: ${stream.to_str()}, ${other.to_str()}"
+			}
+		}
+	}
+	ph = Random.init({ seed: input.seed, algorithm: Philox, stream: input.stream })
+	if ph.next_stream() != Random.init({ seed: input.seed, algorithm: Philox, stream: input.stream.plus_wrap(1) }) {
+		crash "Philox next_stream did not advance the numbered stream"
+	}
+
 	# Non-zero stream initializes cleanly in O(1) without heap allocation across all algorithms
 	nonzero_stream = if (input.stream == 0) 1 else input.stream
 	if Random.init({ seed: input.seed, algorithm: Philox, stream: nonzero_stream }) != Random.from_philox(Random.Advanced.Philox.seed_stream(input.seed, nonzero_stream)) {
@@ -590,6 +674,7 @@ front_door_parity_and_allocs_target = Fuzz.target_with!({
 	name: "front-door-parity-and-allocs",
 	examples: [
 		Fuzz.example({ name: "zero", revision: "1", make: || { seed: 0, stream: 1 } }),
+		Fuzz.example({ name: "xoshiro-stream-zero-collision", revision: "1", make: || { seed: 42, stream: 0xa811_4697_81e0_95f8 } }),
 		Fuzz.example({ name: "highest", revision: "1", make: || { seed: U64.highest, stream: U64.highest } }),
 	],
 	generator: parity_input_gen,

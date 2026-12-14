@@ -36,6 +36,13 @@ echo "Running package tests..."
 "$ROC_BIN" test package/main.roc
 
 echo ""
+echo "Checking examples with their declared dependencies..."
+for example in examples/*.roc; do
+    "$ROC_BIN" check "$example" --no-cache
+    "$ROC_BIN" test "$example" --no-cache
+done
+
+echo ""
 echo "Generating package docs..."
 "$ROC_BIN" docs package/main.roc --output="$docs_dir"
 

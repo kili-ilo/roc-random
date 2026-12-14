@@ -36,6 +36,10 @@ midpoint_from_u64 = |bits| (bits.shr_zf_wrap(12).to_f64() + 0.5) * two_pow_neg_5
 abs_f64 : F64 -> F64
 abs_f64 = |x| if (x < 0.0) 0.0 - x else x
 
+# At the right endpoint lo + (hi - lo) can round above hi.
+mode_in_span : F64, F64, U8 -> F64
+mode_in_span = |lo, hi, fraction| if (fraction == 255) hi else lo + (hi - lo) * (fraction.to_f64() / 255.0)
+
 expect_ok : Try(a, _), Str -> a
 expect_ok = |res, label|
 	match res {
@@ -163,7 +167,7 @@ check_continuous! = |input| {
 	beta_param = 0.25 + (input.beta_raw.to_f64() / 255.0) * 7.75
 	tri_lo = mean - std_dev
 	tri_hi = mean + 2.0 * std_dev
-	tri_mode = tri_lo + (tri_hi - tri_lo) * (input.mode_frac_raw.to_f64() / 255.0)
+	tri_mode = mode_in_span(tri_lo, tri_hi, input.mode_frac_raw)
 
 	# Pre-build scalar continuous generators.
 	norm_gen = expect_ok(Random.normal({ mean, std_dev }), "normal")
@@ -206,6 +210,20 @@ check_continuous! = |input| {
 	gamma_small_gen = expect_ok(Random.gamma({ shape: shape_small, scale: gamma_scale }), "gamma-small")
 	gamma_large_gen = expect_ok(Random.gamma({ shape: shape_large, scale: gamma_scale }), "gamma-large")
 	beta_gen = expect_ok(Random.beta({ alpha, beta: beta_param }), "beta")
+
+	# Couple extreme shapes to force both Gamma draws into the same
+	# magnitude regime. Ratios of huge draws should concentrate at the mean.
+	for (a, b) in [(F64.from_bits(1), 1e-310), (1e-310, 1e-310), (1e308, 1e308), (1.2e308, 1e308)] {
+		gen = expect_ok(Random.beta({ alpha: a, beta: b }), "beta-extreme")
+		for value in Random.step(state, Random.list(gen, 4)).value {
+			if !(value >= 0.0 and value <= 1.0) {
+				crash "beta(${a.to_str()}, ${b.to_str()}) outside [0,1]"
+			}
+			if a >= 1e308 and abs_f64(value - 1.0 / (1.0 + b / a)) > 1e-12 {
+				crash "beta with overflowing shape sum failed concentration at its mean"
+			}
+		}
+	}
 
 	# Check finiteness and strict bounds over multiple draws.
 	var $s = state
@@ -646,7 +664,15 @@ check_discrete! = |input| {
 	check_err(Random.bernoulli(-0.1), |e| e == InvalidProbability, "bernoulli p<0")
 	check_err(Random.bernoulli(1.1), |e| e == InvalidProbability, "bernoulli p>1")
 	check_err(Random.bernoulli(F64.nan), |e| e == InvalidProbability, "bernoulli NaN")
+	# Bernoulli accepts zero. Geometric excludes it. Check both sides of
+	# the domain with magnitudes that cover subnormals through O(1).
+	epsilon = F64.from_bits(1 + (input.prob_raw.to_u64() % 1023).shl_wrap(52))
+	_ = expect_ok(Random.geometric(epsilon), "geometric positive")
+	check_err(Random.geometric(0.0 - epsilon), |e| e == InvalidProbability, "geometric negative")
+	check_err(Random.bernoulli(0.0 - epsilon), |e| e == InvalidProbability, "bernoulli negative")
 	check_err(Random.geometric(0.0), |e| e == InvalidProbability, "geometric p=0")
+	check_err(Random.geometric(F64.infinity), |e| e == InvalidProbability, "geometric infinity")
+	check_err(Random.poisson({ lambda: 18446744073709551616.0 }), |e| e == SupportTooWide, "poisson exceeds U64")
 	check_err(Random.geometric(1.5), |e| e == InvalidProbability, "geometric p>1")
 	check_err(Random.poisson({ lambda: -1.0 }), |e| e == InvalidParams, "poisson lambda<0")
 	check_err(Random.poisson({ lambda: 3.0, min: 5, max: 4 }), |e| e == EmptySupport, "poisson min>max")
@@ -916,7 +942,7 @@ inversion_input_gen = {
 
 check_cdf_quantile_pair : (F64 -> F64), (F64 -> F64), F64, F64, Bool, F64, F64, Str -> {}
 check_cdf_quantile_pair = |q, cdf, lo_bound, hi_bound, strictly_positive, u_lo, u_hi, label| {
-	probes = [u_lo, u_hi, u_min_open, u_max_open, 0.5, 0.9, 0.99]
+	probes = [u_lo, u_hi, u_min_open, u_max_open, 1e-6, 0.5, 0.9, 0.99, 0.99999]
 
 	for u in probes {
 		x = q(u)
@@ -933,8 +959,16 @@ check_cdf_quantile_pair = |q, cdf, lo_bound, hi_bound, strictly_positive, u_lo, 
 		if !p.is_finite() or p < 0.0 or p > 1.0 {
 			crash "${label}: cdf returned out-of-range ${p.to_str()} at x=${x.to_str()}"
 		}
-		if abs_f64(p - u) >= 1e-8 {
-			crash "${label}: |cdf(quantile(u)) - u| >= 1e-8 at u=${u.to_str()}, cdf=${p.to_str()}"
+		# The CDF can round to a support endpoint. In that case the CDF
+		# across a few ULPs of x must still bracket the target. Separate
+		# closed-form and survival tests below avoid the CDF rounding floor.
+		tail = if (u <= 0.5) u else 1.0 - u
+		tol = 1e-9 * tail + 64.0 * two_pow_neg_52
+		if abs_f64(p - u) > tol {
+			dx = 8.0 * two_pow_neg_52 * abs_f64(x)
+			if !(cdf(x - dx) <= u + tol and cdf(x + dx) >= u - tol) {
+				crash "${label}: CDF does not bracket u=${u.to_str()}, x=${x.to_str()}, cdf=${p.to_str()}"
+			}
 		}
 	}
 
@@ -946,19 +980,126 @@ check_cdf_quantile_pair = |q, cdf, lo_bound, hi_bound, strictly_positive, u_lo, 
 		crash "${label}: cdf violated monotonicity on fuzzed pair"
 	}
 
-	sorted_extremes = [u_min_open, 0.5, 0.9, 0.99, u_max_open]
+	sorted_extremes = [u_min_open, 1e-6, 0.5, 0.9, 0.99, 0.99995, 0.99999, u_max_open]
 	var $prev_x = -(F64.infinity)
 	for u in sorted_extremes {
 		x = q(u)
-		if x < $prev_x {
+		if x <= $prev_x {
 			crash "${label}: quantile violated monotonicity across extremes at u=${u.to_str()}"
 		}
 		$prev_x = x
 	}
 }
 
-check_cdf_quantile_inversion : InversionInput -> Fuzz.Outcome
-check_cdf_quantile_inversion = |input| {
+# By conditioning on increasingly small masses, force *rescaled* tail
+# probabilities well below the smallest raw uniform. Reflection computes
+# the small tail directly and preserves its relative accuracy.
+check_normal_tails : F64 -> {}
+check_normal_tails = |cut| {
+	mass = Random.Advanced.Math.norm_cdf(0.0 - cut)
+	above = expect_ok(Random.Advanced.Distributions.normal_quantile({ bounds: Above(cut) }), "tail-above")
+	below = expect_ok(Random.Advanced.Distributions.normal_quantile({ bounds: Below(0.0 - cut) }), "tail-below")
+	log_q = expect_ok(Random.Advanced.Distributions.log_normal_quantile({ bounds: Above(Random.Advanced.Math.exp(cut)) }), "tail-log")
+	gen = expect_ok(Random.Advanced.Distributions.normal(|s| { value: s, state: s }, { bounds: Above(cut) }), "tail-sampler")
+	for u in [0.5, 0.99995, 0.99999, u_max_open] {
+		tail = 1.0 - u
+		log_x = expect_ok(Random.Advanced.Math.ln(log_q(u)), "ln-log-quantile")
+		for x in [above(u), gen(u).value, 0.0 - below(tail), log_x] {
+			ratio = Random.Advanced.Math.norm_cdf(0.0 - x) / mass
+			if !(abs_f64(ratio - tail) <= 1e-10 * tail) {
+				crash "normal conditional survival mismatch at cut=${cut.to_str()}, u=${u.to_str()}"
+			}
+		}
+	}
+}
+
+# At the upper endpoint mode, the PERT CDF is x^(lambda+1).
+# Integer powers give an oracle independent of inc_beta and its inverse.
+check_pert_power : U64 -> {}
+check_pert_power = |lambda| {
+	q = expect_ok(Random.Advanced.Distributions.pert_quantile({ lo: 0.0, mode: 1.0, hi: 1.0, lambda: lambda.to_f64() }), "pert-power")
+	for u in [u_min_open, 1e-12, 1e-6, 0.5] {
+		x = q(u)
+		var $p = x
+		for _ in 0.U64..<lambda {
+			$p = $p * x
+		}
+		if !(abs_f64($p - u) <= 1e-9 * u) {
+			crash "PERT closed form failed at lambda=${lambda.to_str()}, u=${u.to_str()}"
+		}
+	}
+	# At the left mode, even a probability above the median can produce
+	# a tiny quantile. Check -log(S(x)) without forming 1-x.
+	shape = F64.from_bits((1023 + lambda % 61).shl_wrap(52))
+	left = expect_ok(Random.Advanced.Distributions.pert_quantile({ lo: 0.0, mode: 0.0, hi: 1.0, lambda: shape }), "pert-left")
+	var $prev = 0.0
+	for u in [u_min_open, 0.5, 0.51, 0.75, 0.99] {
+		x = left(u)
+		target = expect_ok(Random.Advanced.Math.log1p(0.0 - u), "log survival")
+		log_s = (shape + 1.0) * expect_ok(Random.Advanced.Math.log1p(0.0 - x), "PERT log survival")
+		if !(x >= $prev and abs_f64(log_s - target) <= 2e-12 * abs_f64(target)) {
+			crash "PERT endpoint inverse failed at lambda=${shape.to_str()}, u=${u.to_str()}"
+		}
+		$prev = x
+	}
+}
+
+expect {
+	check_pert_power(60)
+	True
+}
+
+# Direct inversion accepts a finer probability grid than Random.unit_open_f64.
+expect {
+	q = Random.Advanced.Distributions.normal_quantile({})?
+	e = Random.Advanced.Distributions.exponential_quantile({ rate: 2.0 })?
+	[1e-30, 1e-100, 1e-300].all(
+		|u| {
+			back = Random.Advanced.Math.norm_cdf(q(u))
+			abs_f64(back / u - 1.0) < 1e-11 and abs_f64(2.0 * e(u) / u - 1.0) < 1e-14
+		},
+	)
+}
+
+# Intermediate overflow and underflow must not destroy representable answers.
+expect {
+	fixed = |u| { value: u, state: u }
+	cdf = Random.Advanced.Distributions.normal_cdf({ mean: -1e308, std_dev: 1e308 })?
+	q = Random.Advanced.Distributions.normal_quantile({ mean: -1e308, std_dev: 1e308 })?
+	gamma = Random.Advanced.Distributions.gamma(fixed, { shape: 0.0008, scale: 1e300 })?
+	knots = [{ p: 0.1, value: -1.1e308 }, { p: 0.2, value: -1e308 }, { p: 0.8, value: 1e308 }, { p: 0.9, value: 1.1e308 }]
+	custom = Random.Advanced.Distributions.quantiles_quantile({ knots: knots })?
+	inv = Random.Advanced.Distributions.quantiles_cdf({ knots: knots })?
+	draw = Random.Advanced.Distributions.quantiles(fixed, { knots: knots })?
+	abs_f64(cdf(1e308) - Random.Advanced.Math.norm_cdf(2.0)) < 1e-14
+		and abs_f64(q(0.97) / 1e308 - 0.8807936081512508) < 1e-14
+		and abs_f64(gamma(0.5).value / 3.4429839795329576e-77 - 1.0) < 1e-12
+		and abs_f64(custom(0.5) / 1e308) < 1e-15
+		and draw(0.5).value == custom(0.5) and abs_f64(inv(0.0) - 0.5) < 1e-15
+}
+
+expect {
+	q = Random.Advanced.Distributions.normal_quantile({ bounds: Between({ lo: 0.0, hi: 3e-12 }) })?
+	cfg : Random.Advanced.Distributions.PertConfig
+	cfg = { lo: 0.0, mode: 0.5, hi: 1.0, bounds: Between({ lo: 0.5, hi: 0.500000000001 }) }
+	p = Random.Advanced.Distributions.pert_quantile(cfg)?
+	f = Random.Advanced.Distributions.pert_cdf(cfg)?
+	# Half a representable step on this particular interval is about 5.55e-5.
+	[0.125, 0.5, 0.875].all(|u| abs_f64(q(u) / 3e-12 - u) < 1e-14 and abs_f64(f(p(u)) - u) < 5.56e-5)
+}
+
+check_cdf_quantile_inversion! : InversionInput => Fuzz.Outcome
+check_cdf_quantile_inversion! = |input| {
+	cut = 0.5 + 6.5 * (input.mode_frac_raw.to_f64() / 255.0)
+	check_normal_tails(cut)
+	if cut >= 7.0 {
+		Star.mark!("normal mass near rejection threshold")
+	}
+	lambda = 1 + input.pert_lambda_raw.to_u64() % 100
+	check_pert_power(lambda)
+	if lambda == 100 {
+		Star.mark!("concentrated endpoint PERT")
+	}
 	u_a = midpoint_from_u64(input.u1_bits)
 	u_b = midpoint_from_u64(input.u2_bits)
 	(u_lo, u_hi) = if (u_a <= u_b) (u_a, u_b) else (u_b, u_a)
@@ -971,7 +1112,7 @@ check_cdf_quantile_inversion = |input| {
 	tri_lo = mean - std_dev
 	tri_hi = mean + 2.0 * std_dev
 	tri_span = tri_hi - tri_lo
-	tri_mode = tri_lo + tri_span * (input.mode_frac_raw.to_f64() / 255.0)
+	tri_mode = mode_in_span(tri_lo, tri_hi, input.mode_frac_raw)
 	tri_t_lo = tri_lo + 0.2 * tri_span
 	tri_t_hi = tri_lo + 0.8 * tri_span
 	pert_lambda = 1.0 + (input.pert_lambda_raw.to_f64() / 255.0) * 5.0
@@ -1278,7 +1419,7 @@ check_cdf_quantile_inversion = |input| {
 }
 
 distribution_cdf_quantile_inversion_target : Target
-distribution_cdf_quantile_inversion_target = Fuzz.target_with({
+distribution_cdf_quantile_inversion_target = Fuzz.target_with!({
 	name: "distribution-cdf-quantile-inversion",
 	examples: [
 		Fuzz.example({
@@ -1313,7 +1454,7 @@ distribution_cdf_quantile_inversion_target = Fuzz.target_with({
 		}),
 		Fuzz.example({
 			name: "upper-mode-edge",
-			revision: "1",
+			revision: "2",
 			make: || {
 				u1_bits: 0x0000_0000_0000_1000,
 				u2_bits: 0xffff_ffff_ffff_0000,
@@ -1323,14 +1464,14 @@ distribution_cdf_quantile_inversion_target = Fuzz.target_with({
 				sigma_raw: 0,
 				rate_raw: U16.highest,
 				mode_frac_raw: 255,
-				pert_lambda_raw: 0,
+				pert_lambda_raw: 99,
 			},
 		}),
 	],
 	generator: inversion_input_gen,
-	test: check_cdf_quantile_inversion,
+	test!: check_cdf_quantile_inversion!,
 	show: Str.inspect,
-})
+}).with_goals(["normal mass near rejection threshold", "concentrated endpoint PERT"])
 
 # 6. Independent lgamma log-PMF reference oracle for CountTable ---------------
 
@@ -1351,7 +1492,7 @@ count_table_input_gen = {
 	trials: Fuzz.u8_in(1, 60),
 }.Fuzz
 
-build_ref_cdf : (U64 -> F64), U64, U64 -> List(F64)
+build_ref_cdf : (U64 -> F64), U64, U64 -> { cdf : List(F64), weights : List(F64), total : F64 }
 build_ref_cdf = |log_pmf, ref_lo, ref_hi| {
 	count = ref_hi - ref_lo + 1
 	var $log_ws = List.with_capacity(count)
@@ -1386,7 +1527,7 @@ build_ref_cdf = |log_pmf, ref_lo, ref_hi| {
 		$cdf = $cdf.append(if (v > 1.0) 1.0 else v)
 		$i = $i + 1
 	}
-	$cdf
+	{ cdf: $cdf, weights: $ws, total }
 }
 
 ref_cdf_at : List(F64), U64, U64, U64 -> F64
@@ -1419,7 +1560,7 @@ check_count_table_against_ref = |table, log_pmf, min_bound, max_bound, u_fuzz, l
 	# so premature tail truncation would show up as CDF error.
 	ref_lo = if (t_min - min_bound > 32) t_min - 32 else min_bound
 	ref_hi = if (max_bound - t_max > 32) t_max + 32 else max_bound
-	ref_cdf = build_ref_cdf(log_pmf, ref_lo, ref_hi)
+	{ cdf: ref_cdf, weights, total } = build_ref_cdf(log_pmf, ref_lo, ref_hi)
 
 	# Check boundary CDF values outside compiled table.
 	if t_min > 0 and table.cdf_at(t_min - 1) != 0.0 {
@@ -1450,10 +1591,31 @@ check_count_table_against_ref = |table, log_pmf, min_bound, max_bound, u_fuzz, l
 		if sample < t_min or sample > t_max {
 			crash "${label}: sample_u(${u.to_str()})=${sample.to_str()} outside [${t_min.to_str()}, ${t_max.to_str()}]"
 		}
-		f_prev = if (sample == 0) 0.0 else ref_cdf_at(ref_cdf, ref_lo, ref_hi, sample - 1)
-		f_curr = ref_cdf_at(ref_cdf, ref_lo, ref_hi, sample)
-		if f_prev > u + 1e-9 or !(u < f_curr + 1e-9) {
-			crash "${label}: sample_u(${u.to_str()})=${sample.to_str()} violated bracket [${f_prev.to_str()}, ${f_curr.to_str()})"
+		forced = table.generator(|p| { value: p, state: p })(u)
+		if forced.value != sample or forced.state != u {
+			crash "${label}: generator disagreed with sample_u"
+		}
+		# Bound the smaller tail directly. Absolute CDF slack would swallow
+		# millions of open-grid steps. Allow the omitted mass in each tail.
+		tail = if (u > 0.5) 1.0 - u else u
+		tol = 1e-9 * tail + 2e-26
+		i = sample - ref_lo
+		lower = if u > 0.5 {
+			var $survival = 0.0
+			var $j = weights.len() - 1
+			while $j > i {
+				$survival = $survival + (weights.get($j) ?? 0.0)
+				$j = $j - 1
+			}
+			$survival / total
+		} else if i == 0 {
+			0.0
+		} else {
+			ref_cdf.get(i - 1) ?? 0.0
+		}
+		upper = lower + (weights.get(i) ?? 0.0) / total
+		if !(lower <= tail + tol and upper >= tail - tol) {
+			crash "${label}: sample ${sample.to_str()} violates tail bracket at u=${u.to_str()}"
 		}
 	}
 }
@@ -1462,6 +1624,20 @@ poisson_log_pmf : F64 -> (U64 -> F64)
 poisson_log_pmf = |lambda| {
 	ln_lambda = expect_ok(Random.Advanced.Math.ln(lambda), "poisson-ln-lambda")
 	|k| k.to_f64() * ln_lambda - lambda - Random.Advanced.Math.lgamma((k + 1).to_f64())
+}
+
+expect {
+	t = expect_ok(Random.Advanced.Distributions.poisson_table({ lambda: 1000.0 }), "Poisson tail")
+	check_count_table_against_ref(t, poisson_log_pmf(1000.0), 0, U64.highest, 1.0 - 1e-12, "Poisson tail")
+	p = 0.7728818515119767
+	b = expect_ok(Random.Advanced.Distributions.binomial_table({ trials: 2150, probability: p }), "Binomial tail")
+	check_count_table_against_ref(b, binomial_log_pmf(2150, p), 0, 2150, 7.503606394381629e-16, "Binomial tail")
+	True
+}
+
+expect {
+	t = expect_ok(Random.Advanced.Distributions.poisson_table({ lambda: 1.0, min: U64.highest }), "last count")
+	t.len() == 1 and t.min_value() == U64.highest and t.max_value() == U64.highest and t.sample_u(0.5) == U64.highest
 }
 
 neg_bin_log_pmf : F64, F64 -> (U64 -> F64)

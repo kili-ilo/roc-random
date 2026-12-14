@@ -1,119 +1,140 @@
-# (Pseudo-)Randomness for Roc
+# roc-random
 
-A [Roc](https://github.com/roc-lang/roc) library for deterministic pseudorandom number generation and probability distributions.
+Generate repeatable random values in [Roc](https://github.com/roc-lang/roc). Use a fixed seed to replay a simulation, or supply a new one from your platform's clock or OS entropy.
 
-`roc-random` turns caller-supplied seeds into integers, floats, booleans, lists, shuffles, weighted choices, and common continuous and discrete distributions without performing any host effects. Because the library is pure, callers bring their own seed from whatever source their platform exposes (a clock, OS entropy, or a fixed constant for reproducible runs).
-
-Contributions and feedback are welcome.
-
-### Used By
-
-- https://github.com/roc-lang/examples/blob/main/examples/RandomNumbers/main.roc
-- https://github.com/lukewilliamboswell/roc-ray
-- https://github.com/jared-cone/roctris
+[API reference](https://kili-ilo.github.io/roc-random/) · [Examples](#examples) · [Verification guide](verification/README.md)
 
 ## Quick start
 
-`Random` is the default entry point. Pass a record containing `seed` to `Random.init`. Unspecified fields use defaults: 256-bit xoshiro256++ with SplitMix64 seeding on stream `0`.
+From the repository root, run `roc examples/simple.roc`. It prints `Random number is 63` every time.
+
+To try a second draw, save this as `rolls.roc` next to the `package` directory and run `roc rolls.roc`.
 
 ```roc
+app [main!] {
+    rand: "package/main.roc",
+    roc: "0.1.0",
+}
+
 import rand.Random
 
-# Generate integers between 25 and 75 (inclusive).
-generate_a_number = Random.bounded_u32(25, 75)
+main! = |_args| {
+    die = Random.bounded_u8(1, 6)
+    state = Random.init({ seed: 1234 })
 
-# Generate a list of 10 numbers.
-generate_ten_numbers = Random.list(generate_a_number, 10)
-
-# Initialize state (defaults to xoshiro256++, stream 0).
-state = Random.init({ seed: 1234 })
-{ value: numbers, .. } = Random.step(state, generate_ten_numbers)
+    first = Random.step(state, die)
+    second = Random.next(first, die)
+    echo!("Rolled ${first.value.to_str()} and ${second.value.to_str()}\n")
+    Ok({})
+}
 ```
 
-Override `stream` or `algorithm` in the same record when you want independent streams or a different backing PRNG:
+A generator describes what to draw. `step` runs it and returns `{ value, state }`. Pass that result to `next` to keep drawing. Reusing the original state repeats the first roll.
 
-```roc
-# Independent streams from one seed
-worker_a = Random.init({ seed: 1234, stream: 0 })
-worker_b = Random.init({ seed: 1234, stream: 1 })
+For a handful of dice, pass `Random.list(die, 5)` to `step`. Integer bounds include both ends. Float bounds include the lower end and exclude the upper end.
 
-# Advance an existing state to an independent stream
-next_worker = worker_a.next_stream()
+## Distributions
 
-# Select PCG32 or counter-based Philox-4x64-10 through the same entry point
-pcg_state = Random.init({ seed: 1234, algorithm: Pcg })
-philox_state = Random.init({ seed: 1234, algorithm: Philox })
-```
-
-## Non-uniform distributions
-
-Everyday distributions live directly on `Random` with defaulted config records and construction-time validation:
+Build the generator once and reuse it. Constructors check their arguments up front. Inside a function that returns `Try`, use `?` to pass errors back to the caller.
 
 ```roc
 latency_ms = Random.normal({ mean: 50.0, std_dev: 8.0, bounds: Above(0.0) })?
 arrivals = Random.poisson({ lambda: 3.5 })?
-heads = Random.binomial({ trials: 10, probability: 0.5 })?
+sample = Random.step(Random.init({ seed: 42 }), { latency_ms, arrivals }.Random)
 ```
 
-Baseline distributions on `Random`:
-- **Continuous**: `standard_normal`, `normal`, `log_normal`, `standard_exponential`, `exponential`, `triangular`, `gamma`, `beta`, plus `unit_open_f64` (strictly inside `[2^-53, 1 - 2^-53]`).
-- **Discrete**: `bernoulli`, `geometric`, `poisson`, `binomial`.
-- **Weighted selection**: `choice_weighted` / `choice_weighted_try` and the `weighted` / `weighted_try` generator mixture combinator (`O(log K)` per draw).
+| What you need | Use on `Random` |
+| --- | --- |
+| A probability strictly between 0 and 1 | `unit_open_f64` |
+| A measurement around a mean | `normal`, `standard_normal` |
+| A positive measurement with a long right tail | `log_normal` |
+| A waiting time | `exponential`, `standard_exponential`, `gamma` |
+| A bounded estimate or a proportion | `triangular`, `beta` |
+| A yes/no trial or the number of failures before success | `bernoulli`, `geometric` |
+| A count of events or successes | `poisson`, `binomial` |
 
-Specialized distributions (`pert`, `neg_bin`, `quantiles`), generic constructors parameterized over any open-interval uniform generator, compiled `CountTable`s, and direct `*_quantile` / `*_cdf` evaluators live on `Random.Advanced.Distributions`:
+### Weighted choices
+
+`choice_weighted` selects a **value**. `weighted` selects a **generator** and then runs it.
+
+```roc
+weather = Random.choice_weighted(("Dry", 3.0), [("Wet", 1.0)])
+
+rain_mm = Random.weighted(
+    { weight: 3.0, generator: Random.static(0.0) },
+    [{ weight: 1.0, generator: Random.f64(1.0, 10.0) }],
+)?
+```
+
+Weights are relative. If they all equal zero, `choice_weighted` picks uniformly and `weighted` returns `Err(InvalidWeights)`.
+
+For a list that might be empty, use `choice_weighted_try` or `weighted_try`. Both return `Err(ListWasEmpty)` on an empty list.
+
+### Percentiles and custom distributions
+
+Import `rand.Random.Advanced.Distributions` to calculate a probability or percentile without drawing a sample. It also provides PERT, negative binomial and custom quantile distributions.
 
 ```roc
 import rand.Random.Advanced.Distributions
-import rand.Random.Advanced.Xoshiro
 
-estimate = Distributions.pert(Xoshiro.unit_open_f64, { lo: 2.0, mode: 4.0, hi: 12.0 })?
-{ value, .. } = Xoshiro.step(Xoshiro.seed(42), estimate)
+percentile = Distributions.pert_quantile({ lo: 2.0, mode: 4.0, hi: 12.0 })?
+budget_hours = percentile(0.9)
 ```
+
+For repeated draws, pass `Random.unit_open_f64` or your own uniform generator to `Distributions.pert`. See [distributions.roc](examples/distributions.roc) for a working example.
+
+## Algorithms and streams
+
+`Random.init({ seed: 42 })` uses Xoshiro on stream `0`. Set `algorithm` to switch generators. Set `stream` to give each worker a reproducible starting point.
+
+```roc
+worker_a = Random.init({ seed: 42, algorithm: Philox, stream: 0 })
+worker_b = Random.init({ seed: 42, algorithm: Philox, stream: 1 })
+```
+
+| Algorithm | When to use it | How streams work |
+| --- | --- | --- |
+| `Xoshiro` (default) | General use, 64-bit draws | IDs give distinct starting states at a fixed seed. Use successive `next_stream()` jumps for a fixed spacing of 2^128 steps. |
+| `Philox` | Parallel work or random access | Each ID selects a block of 2^194 words. `worker_a.next_stream()` above starts at `worker_b`, so assign each ID only once. |
+| `Pcg` | Replay a 32-bit PCG sequence | Uses the low 32 seed bits. IDs below 2^31 select distinct variants, which can still produce correlated draws. |
+
+For a fixed algorithm, stream `0` matches its `Random.Advanced` seed constructor. These generators are unsuitable for cryptographic keys, tokens or secrets.
+
+### Direct access with `Random.Advanced`
+
+Import only the module you need. For example, `import rand.Random.Advanced.Philox` lets you call `Philox.seed(42).seek(1000)` to skip 1,000 words.
+
+| Module | Operations |
+| --- | --- |
+| `Xoshiro` | Split xoshiro256++ sequences with `jump` and `long_jump` |
+| `Pcg` | Select a PCG variant, advance or rewind by a number of 32-bit steps |
+| `Philox` | Seek within Philox-4x64-10 or evaluate a block at a given key and counter |
+| `Distributions` | Compile count tables, use custom uniform sources, evaluate CDFs and quantiles |
+| `Math` | Evaluate deterministic binary64 functions such as `norm_cdf` and `inc_beta` |
 
 ## Examples
 
-Runnable examples live in `examples/`:
+Run any file with `roc examples/<name>.roc`. The examples use the local package until the release workflow updates their bundle URLs.
 
-- `simple.roc`: generate one bounded integer.
-- `numbers.roc`: generate a list of bounded integers.
-- `dice.roc`: roll multiple dice and sum them.
-- `encounter.roc`: build a record from several generators.
-- `record-builder.roc`: compose generators with Roc's record-builder syntax.
-- `state-threading.roc`: chain draws with `step` and `next`.
-- `variants.roc`: create independent streams with `stream` and `next_stream`.
-- `color.roc`: build an RGBA record from byte generators.
-- `distributions.roc`: sample from normal, Poisson, binomial, and PERT distributions.
-- `advanced.roc`: use `Random.Advanced.Xoshiro` (`jump`, `long_jump`), `Random.Advanced.Pcg` (`fast_forward`, `rewind`), and `Random.Advanced.Philox` (`seek`).
-
-## Algorithms and `Random.Advanced`
-
-Most code only needs `import rand.Random`. Access `Random.Advanced` (or import `rand.Random.Advanced.Xoshiro`, `rand.Random.Advanced.Pcg`, `rand.Random.Advanced.Philox`, `rand.Random.Advanced.Distributions`, `rand.Random.Advanced.Math`) when you need algorithm-specific PRNG operations, zero dispatch overhead on `State`, generic or specialized distributions (`pert`, `neg_bin`, `quantiles`, compiled `CountTable`s, direct `*_quantile`/`*_cdf`), or the deterministic binary64 math helpers.
-
-| | `Random` (default) | `Random.Advanced.Xoshiro` | `Random.Advanced.Pcg` | `Random.Advanced.Philox` |
-| --- | --- | --- | --- | --- |
-| Algorithm | xoshiro256++ (configurable) | xoshiro256++ | PCG RXS-M-XS 32/32 | Philox-4x64-10 |
-| State size | 256 bits (default) | 256 bits | 32 bits | 128-bit key + 256-bit counter |
-| Stream period | 2^256 - 1 | 2^256 - 1 | 2^32 (~4.3 billion) | 2^258 words |
-| Output per step | 64 bits | 64 bits | 32 bits | 64 bits (4-word blocks) |
-| Seeding | `Random.init({ seed, algorithm?, stream? })` | `seed : U64 -> State` | `seed`, `seed_variant` | `seed`, `seed_stream`, `from_key_counter` |
-| Independent streams | `stream` field / `next_stream` | `jump` (2^128), `long_jump` (2^192) | `seed_variant` (2^31) | `stream` counter lane (2^64) |
-| Random-access seek | — | — | `fast_forward`, `rewind` | `seek` (O(1)) |
-| Reference parity | matches `Random.Advanced` when `stream: 0` | Rust [`rand_xoshiro`](https://docs.rs/rand_xoshiro) | [pcg-c](https://github.com/imneme/pcg-c) | Random123 / NumPy `Philox` |
-
-None of these generators are cryptographically secure. Do not use them for keys, tokens, or secrets.
+| Task | Examples |
+| --- | --- |
+| Draw integers and roll dice | [One number](examples/simple.roc), [a list](examples/numbers.roc), [dice](examples/dice.roc) |
+| Build records | [RGBA color](examples/color.roc), [encounter](examples/encounter.roc), [record builder](examples/record-builder.roc) |
+| Reuse the state and split streams | [Consecutive draws](examples/state-threading.roc), [numbered streams and jumps](examples/variants.roc) |
+| Sample distributions | [Normal, Poisson, binomial and PERT](examples/distributions.roc) |
+| Jump, rewind and seek | [Algorithm-specific operations](examples/advanced.roc) |
 
 ## Verification
 
-External verification tooling lives under [`verification/`](verification/README.md):
+| Local task | Command |
+| --- | --- |
+| Run the package tests | `roc test package/main.roc` |
+| Replay cached SciPy and mpmath answers without Python | `roc test verification/reference/main.roc` |
+| Run a [parallel reference campaign](verification/README.md#parallel-reference-campaigns) | `python3 verification/reference/fuzz.py --cases 1000000` |
+| Preview the API reference | `roc docs package/main.roc --serve` |
 
-- **Package tests**: `roc test package/main.roc` runs unit tests and embedded known-answer vectors for `Random.Advanced.Xoshiro`, `Random.Advanced.Pcg`, `Random.Advanced.Philox`, `Random.Advanced.Math`, `Random.Advanced.Distributions`, and `Random`.
-- **Oracles (`verification/oracles/`)**: A [`roc-star`](https://github.com/lukewilliamboswell/roc-star) suite with fuzz properties, allocation checks, per-algorithm state-machine models, bitvector proofs (`Solve`), and `Bench` scaling checks. See [`verification/oracles/README.md`](verification/oracles/README.md).
-- **External reference checks (`verification/xoshiro/`)**: Local scripts that diff against Vigna's C reference and Rust's `rand_xoshiro`, plus the PractRand 0.95 harness and logs. See [`verification/xoshiro/README.md`](verification/xoshiro/README.md).
+See the [verification guide](verification/README.md) for CI checks, [correctness and performance oracles](verification/oracles/README.md) and [external generator comparisons](verification/xoshiro/README.md).
 
-## Documentation
+## Used by
 
-API docs are published at [kili-ilo.github.io/roc-random](https://kili-ilo.github.io/roc-random/).
-
-## Seeding
-
-Because all functions in this package are pure, repeated runs with a fixed seed produce the same sequence. Pass a varying seed from your platform (such as system time or OS entropy) when you want different output on each run.
+[Roc random numbers example](https://github.com/roc-lang/examples/blob/main/examples/RandomNumbers/main.roc) · [roc-ray](https://github.com/lukewilliamboswell/roc-ray) · [roctris](https://github.com/jared-cone/roctris)

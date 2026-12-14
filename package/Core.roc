@@ -99,29 +99,48 @@ Core :: [].{
 
 	choice_weighted_with : (a, F64), List((a, F64)), (F64, F64 -> Generator(state, F64)), (U64 -> Generator(state, U64)) -> Generator(state, a)
 	choice_weighted_with = |first, rest, make_f64, below| {
-		var $total_weight = 0.0
-		var $pos_count = 0.U64
-
 		first_weight = first.1
-		expect first_weight.is_finite() and first_weight >= 0.0
-		first_pos = first_weight.is_finite() and first_weight > 0.0
-		if first_pos {
-			$total_weight = first_weight
-			$pos_count = 1
+		if !(first_weight >= 0.0) {
+			crash "choice_weighted requires non-negative weights"
 		}
+		var $total_weight = first_weight
+		var $pos_count = if (first_weight > 0.0) 1.U64 else 0.U64
 
 		for (_, raw_weight) in rest {
-			expect raw_weight.is_finite() and raw_weight >= 0.0
-			if raw_weight.is_finite() and raw_weight > 0.0 {
+			if !(raw_weight >= 0.0) {
+				crash "choice_weighted requires non-negative weights"
+			}
+			if raw_weight > 0.0 {
 				$total_weight = $total_weight + raw_weight
 				$pos_count = $pos_count + 1
 			}
 		}
 
-		if !($total_weight.is_finite() and $total_weight > 0.0) or $pos_count == 0 {
+		if $pos_count == 0 {
 			return choice_with(first.0, rest.map(|(item, _)| item), below)
 		}
 
+		# Preserve the original rounding for finite sums. On overflow rescale
+		# by the largest entry. If any are infinite, only those entries tie.
+		rescale = !$total_weight.is_finite()
+		var $scale = 1.0
+		if rescale {
+			$scale = first_weight
+			for (_, weight) in rest {
+				if weight > $scale {
+					$scale = weight
+				}
+			}
+			$total_weight = rescaled_weight(first_weight, $scale)
+			$pos_count = if ($total_weight > 0.0) 1 else 0
+			for (_, weight) in rest {
+				w = rescaled_weight(weight, $scale)
+				if w > 0.0 {
+					$total_weight = $total_weight + w
+					$pos_count = $pos_count + 1
+				}
+			}
+		}
 		total_weight = $total_weight
 		count = $pos_count
 
@@ -129,7 +148,7 @@ Core :: [].{
 		var $cum = List.with_capacity(count)
 		var $running = 0.0
 
-		if count == 1 + rest.len() {
+		if !rescale and count == 1 + rest.len() {
 			$items = $items.append(first.0)
 			$running = first_weight
 			$cum = $cum.append($running / total_weight)
@@ -140,16 +159,18 @@ Core :: [].{
 				$cum = $cum.append($running / total_weight)
 			}
 		} else {
-			if first_pos {
+			w0 = if (rescale) rescaled_weight(first_weight, $scale) else first_weight
+			if w0 > 0.0 {
 				$items = $items.append(first.0)
-				$running = first_weight
+				$running = w0
 				$cum = $cum.append($running / total_weight)
 			}
 
 			for (item, raw_weight) in rest {
-				if raw_weight.is_finite() and raw_weight > 0.0 {
+				w = if (rescale) rescaled_weight(raw_weight, $scale) else raw_weight
+				if w > 0.0 {
 					$items = $items.append(item)
-					$running = $running + raw_weight
+					$running = $running + w
 					$cum = $cum.append($running / total_weight)
 				}
 			}
@@ -243,7 +264,7 @@ Core :: [].{
 		bits =
 			if a.is_zero() {
 				# For positive or negative zero, return the highest negative subnormal.
-				0x8000_0000
+				0x8000_0001
 			} else if a.is_positive() {
 				# Positive magnitude shrinks toward 0.0; brings infinity down to highest.
 				F32.to_bits(a) - 1
@@ -264,7 +285,7 @@ Core :: [].{
 		bits =
 			if a.is_zero() {
 				# For positive or negative zero, return the highest negative subnormal.
-				0x8000_0000_0000_0000
+				0x8000_0000_0000_0001
 			} else if a.is_positive() {
 				# Positive magnitude shrinks toward 0.0; brings infinity down to highest.
 				F64.to_bits(a) - 1
@@ -316,6 +337,33 @@ Core :: [].{
 two_pow_neg_52 : F64
 two_pow_neg_52 = F64.from_bits(0x3cb0_0000_0000_0000)
 
+rescaled_weight : F64, F64 -> F64
+rescaled_weight = |weight, scale| if (weight == scale) 1.0 else weight / scale
+
+## Test exact decision boundaries without relying on a particular PRNG.
+expect {
+	unit = |_, _| |u| { value: u, state: u }
+	below = |_| |_| crash "positive weights reached the all-zero fallback"
+	equal_ok = [F64.from_bits(1), 1e-300, 1.0, 1e308, F64.highest, F64.infinity].all(
+		|w| {
+			g = Core.choice_weighted_with((A, w), [(Zero, 0.0), (B, w), (Zero, 0.0)], unit, below)
+			g(0.0).value == A and g(Core.step_down_f64(0.5)).value == A
+				and g(0.5).value == B and g(Core.step_down_f64(1.0)).value == B
+		},
+	)
+	skew = Core.choice_weighted_with((A, 5e307), [(B, 1.5e308)], unit, below)
+	infs = Core.choice_weighted_with((A, 1e308), [(B, F64.infinity), (C, F64.infinity)], unit, below)
+	equal_ok and skew(0.24).value == A and skew(0.26).value == B
+		and infs(0.0).value == B and infs(0.5).value == C
+}
+
+## A rounded result of negative zero must stay strictly below an upper bound of zero.
+expect {
+	lo32 = F32.from_bits(0x8000_0001)
+	lo64 = F64.from_bits(0x8000_0000_0000_0001)
+	Core.scale_ratio_f32(lo32, 0.0, 0.75) == lo32 and Core.scale_ratio_f64(lo64, 0.0, 0.75) == lo64
+}
+
 ## unit_open_from_u64 stays in [2^-53, 1 - 2^-53] with exact antithetic symmetry.
 expect {
 	min_u = Core.unit_open_from_u64(0)
@@ -342,7 +390,7 @@ expect {
 ## step_down_f32 handles special values and shrinks finite numbers.
 expect {
 	actual =
-		\\zero: ${Str.inspect(Core.step_down_f32(0.0) == F32.from_bits(0x8000_0000))}
+		\\zero: ${Str.inspect(Core.step_down_f32(0.0) == F32.from_bits(0x8000_0001))}
 		\\inf: ${Str.inspect(Core.step_down_f32(F32.infinity) == F32.highest)}
 		\\neg_inf: ${Str.inspect(Core.step_down_f32(-(F32.infinity)) == -(F32.infinity))}
 		\\lowest: ${Str.inspect(Core.step_down_f32(F32.lowest) == -(F32.infinity))}
@@ -365,7 +413,7 @@ expect {
 ## step_down_f64 handles special values and shrinks finite numbers.
 expect {
 	actual =
-		\\zero: ${Str.inspect(Core.step_down_f64(0.0) == F64.from_bits(0x8000_0000_0000_0000))}
+		\\zero: ${Str.inspect(Core.step_down_f64(0.0) == F64.from_bits(0x8000_0000_0000_0001))}
 		\\inf: ${Str.inspect(Core.step_down_f64(F64.infinity) == F64.highest)}
 		\\neg_inf: ${Str.inspect(Core.step_down_f64(-(F64.infinity)) == -(F64.infinity))}
 		\\lowest: ${Str.inspect(Core.step_down_f64(F64.lowest) == -(F64.infinity))}

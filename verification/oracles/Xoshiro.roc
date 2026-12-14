@@ -11,6 +11,7 @@ Xoshiro :: [].{
 		jump_walk_target,
 		rotl_23_bijective_target,
 		rotl_45_bijective_target,
+		stream_zero_swap_target,
 	]
 }
 
@@ -132,6 +133,23 @@ rotl_45_bijective_target = Solve.prove_target({
 	name: "proof-xoshiro-rotl-45-bijective",
 	vars: Solve.u64,
 	claim: |x| rotl64(rotl64(x, 45), 19).eq(x),
+})
+
+## The raw mixer permutes IDs via odd multiplication, xor-shifts, addition
+## and XOR. Express outputs relative to the seed (XOR each with the seed).
+## For nonzero IDs, raw differs from the old stream-zero output displaced.
+## Show the adjustment avoids zero and admits a left inverse in this domain.
+stream_zero_swap_target : Target
+stream_zero_swap_target = Solve.prove_when_target({
+	name: "proof-xoshiro-stream-zero-swap",
+	vars: { raw: Solve.u64, displaced: Solve.u64 }.Solve,
+	given: |{ raw, displaced }| raw.neq(displaced),
+	claim: |{ raw, displaced }| {
+		zero = Solve.Uint.of_width(0, 64)
+		adjusted = Solve.if_else(raw.eq(zero), displaced, raw)
+		inverse = Solve.if_else(adjusted.eq(displaced), zero, adjusted)
+		Solve.all([adjusted.neq(zero), inverse.eq(raw)])
+	},
 })
 
 ## Exhaustive BFS verifies the Xoshiro jump-commutativity model across all 27 states.

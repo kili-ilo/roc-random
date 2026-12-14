@@ -22,6 +22,8 @@ Performance :: [].{
 		random_gamma_workload,
 		random_poisson_workload,
 		random_binomial_workload,
+		truncated_pert_workload,
+		poisson_table_workload,
 		advanced_distributions_quantiles_workload,
 		choice_weighted_by_categories_workload,
 		random_bool_scenario,
@@ -206,6 +208,35 @@ random_binomial_workload = Bench.workload({
 	setup: |n| { n, gen: unwrap_bench_gen(Random.binomial({ trials: 30, probability: 0.4 })) },
 	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
 	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+# This path evaluates an inverse beta CDF per draw. Benchmarking only
+# untruncated beta sampling would miss changes to Newton convergence.
+truncated_pert_workload : Target
+truncated_pert_workload = Bench.workload({
+	name: "truncated-pert-list",
+	cases: [20, 40, 80, 160],
+	setup: |n| {
+		gen = Random.Advanced.Distributions.pert(Random.unit_open_f64, { lo: 0.0, mode: 0.3, hi: 1.0, bounds: Above(0.5) })
+		{ n, gen: unwrap_bench_gen(gen) }
+	},
+	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
+	measure: Bench.input(|{ n, .. }| { count: n }),
+	max_growth: Linear,
+})
+
+# Time compilation separately from draws. The support grows with sqrt(lambda).
+poisson_table_workload : Target
+poisson_table_workload = Bench.workload({
+	name: "poisson-table-build",
+	cases: [8, 16, 32, 64, 128],
+	setup: |n| n,
+	run: |n| match Random.Advanced.Distributions.poisson_table({ lambda: (n * n).to_f64() }) {
+		Ok(table) => table.len()
+		Err(_) => crash "unexpected Poisson table error"
+	},
+	measure: Bench.input(|n| { std_dev: n }),
 	max_growth: Linear,
 })
 

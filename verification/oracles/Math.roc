@@ -220,8 +220,33 @@ two_pow_neg_52 = F64.from_bits(0x3cb0_0000_0000_0000)
 two_pow_neg_53 : F64
 two_pow_neg_53 = F64.from_bits(0x3ca0_0000_0000_0000)
 
+# For integer m, start at I_x(1,b) and advance the first shape with
+# the beta recurrence. No log-gamma or continued fraction is involved.
+check_skewed_beta : U64, U64 -> {}
+check_skewed_beta = |m, exponent| {
+	b = F64.from_bits((1023 - exponent).shl_wrap(52))
+	x = 1.0 - 0.125 / m.to_f64()
+	log_tail = b * expect_ok(Random.Advanced.Math.log1p(0.0 - x), "beta log tail")
+	var $ref = 0.0 - Random.Advanced.Math.expm1(log_tail)
+	var $term = Random.Advanced.Math.exp(log_tail)
+	for i in 1.U64..<m {
+		$term = $term * x * (b + (i - 1).to_f64()) / i.to_f64()
+		$ref = $ref - $term
+	}
+	got = Random.Advanced.Math.inc_beta(x, m.to_f64(), b)
+	if !(got > 0.0 and got <= 1.0 and abs_f64(got - $ref) <= 2e-11 * $ref) {
+		crash "skewed inc_beta: m=${m.to_str()}, b=${b.to_str()}, got ${got.to_str()} vs ${$ref.to_str()}"
+	}
+}
+
+expect {
+	check_skewed_beta(64, 52)
+	True
+}
+
 check_normal_special : SpecialInput -> Fuzz.Outcome
 check_normal_special = |input| {
+	check_skewed_beta(2 + input.a_raw.to_u64() % 63, 12 + input.b_raw.to_u64() % 49)
 	# norm_cdf vs Maclaurin series on [-3.0, 3.0]
 	z = input.z_raw.to_f64() / 10923.0
 	cdf_z = Random.Advanced.Math.norm_cdf(z)
@@ -246,10 +271,13 @@ check_normal_special = |input| {
 	if Random.Advanced.Math.phi_diff(b_pt, a_pt) != 0.0 or Random.Advanced.Math.phi_diff(a_pt, a_pt) != 0.0 {
 		crash "phi_diff did not return 0.0 for b <= a"
 	}
-	if Random.Advanced.Math.phi_diff(a_pt, b_pt) != Random.Advanced.Math.phi_diff(0.0 - b_pt, 0.0 - a_pt) {
+	# Intervals crossing zero use different rounded complements when
+	# reflected. A few units of roundoff are possible in the subtraction.
+	d_ab = Random.Advanced.Math.phi_diff(a_pt, b_pt)
+	reflected = Random.Advanced.Math.phi_diff(0.0 - b_pt, 0.0 - a_pt)
+	if !(abs_f64(d_ab - reflected) <= 4.0 * two_pow_neg_52) {
 		crash "phi_diff violated reflection symmetry"
 	}
-	d_ab = Random.Advanced.Math.phi_diff(a_pt, b_pt)
 	d_split = Random.Advanced.Math.phi_diff(a_pt, m_pt) + Random.Advanced.Math.phi_diff(m_pt, b_pt)
 	if abs_f64(d_ab - d_split) > 1e-13 {
 		crash "phi_diff violated additivity"
@@ -281,6 +309,16 @@ check_normal_special = |input| {
 		}
 	}
 
+	# Rescaled probabilities need not be on the raw uniform grid. Probe
+	# powers of two down to 2^-1000 and measure the error in log space.
+	exponent = 1 + input.g_raw.to_u64() % 1000
+	small = F64.from_bits((1023 - exponent).shl_wrap(52))
+	tail_z = expect_ok(Random.Advanced.Math.norm_inv_cdf(small), "log-tail quantile")
+	log_mass = expect_ok(Random.Advanced.Math.ln(Random.Advanced.Math.norm_cdf(tail_z)), "log-tail mass")
+	if !(abs_f64(log_mass + exponent.to_f64() * 0.6931471805599453) < 1e-10) {
+		crash "log-tail round trip failed for exponent ${exponent.to_str()}"
+	}
+
 	expect_domain_err(Random.Advanced.Math.norm_inv_cdf(0.0), "norm_inv_cdf(0)")
 	expect_domain_err(Random.Advanced.Math.norm_inv_cdf(1.0), "norm_inv_cdf(1)")
 	expect_domain_err(Random.Advanced.Math.norm_inv_cdf(F64.nan), "norm_inv_cdf(NaN)")
@@ -303,7 +341,7 @@ check_normal_special = |input| {
 	if !ib.is_finite() or ib < 0.0 or ib > 1.0 {
 		crash "inc_beta out of [0, 1]"
 	}
-	if abs_f64((ib + ib_sym) - 1.0) > 1e-11 {
+	if !(abs_f64((ib + ib_sym) - 1.0) <= 1e-11) {
 		crash "inc_beta symmetry violated"
 	}
 	if Random.Advanced.Math.inc_beta(x + 0.0005, a, b) < ib {
@@ -322,6 +360,18 @@ check_normal_special = |input| {
 		crash "inc_beta endpoint clamping failed"
 	}
 
+	# Correlated shapes target the switch between the two continued
+	# fractions. Probe across powers of two, within one standard deviation
+	# of the median where rounding the probability to 0 or 1 would be wrong.
+	shape = F64.from_bits((1023 + input.a_raw.to_u64() % 41).shl_wrap(52))
+	delta = 0.25 / shape.sqrt()
+	left = Random.Advanced.Math.inc_beta(0.5 - delta, shape, shape)
+	mid = Random.Advanced.Math.inc_beta(0.5, shape, shape)
+	right = Random.Advanced.Math.inc_beta(0.5 + delta, shape, shape)
+	if !(0.0 < left and left < mid and mid < right and right < 1.0 and abs_f64(mid - 0.5) <= 1e-10) {
+		crash "inc_beta near the median failed for equal shapes ${shape.to_str()}"
+	}
+
 	Fuzz.keep
 }
 
@@ -329,6 +379,9 @@ normal_special_differential_target : Target
 normal_special_differential_target = Fuzz.target_with({
 	name: "math-normal-special-differential",
 	examples: [
+		Fuzz.example({ name: "log-tail", revision: "1", make: || { z_raw: 0, u_bits: 0, g_raw: 999, x_raw: 0, a_raw: 0, b_raw: 0 } }),
+		Fuzz.example({ name: "phi-diff-cross-zero", revision: "1", make: || { z_raw: -8902, u_bits: 0, g_raw: 0, x_raw: 0, a_raw: 0, b_raw: 0 } }),
+		Fuzz.example({ name: "large-symmetric-beta", revision: "1", make: || { z_raw: 0, u_bits: 0, g_raw: 0, x_raw: 32768, a_raw: 40, b_raw: 40 } }),
 		Fuzz.example({ name: "midpoint", revision: "1", make: || { z_raw: 0, u_bits: 0x8000_0000_0000_0000, g_raw: 0, x_raw: 32768, a_raw: 64, b_raw: 128 } }),
 		Fuzz.example({ name: "lower-extreme-u", revision: "1", make: || { z_raw: I16.lowest, u_bits: 0, g_raw: 100, x_raw: 0, a_raw: 0, b_raw: 255 } }),
 		Fuzz.example({ name: "upper-extreme-u", revision: "1", make: || { z_raw: I16.highest, u_bits: U64.highest, g_raw: U16.highest, x_raw: U16.highest, a_raw: 255, b_raw: 0 } }),

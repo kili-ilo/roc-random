@@ -1,31 +1,24 @@
 import Core
 import Math
 
-## Generic probability distributions, compiled count tables, and direct CDF /
-## quantile evaluators.
-##
-## Exposed as `Random.Advanced.Distributions`. Everyday distributions are available
-## directly on `Random` with no extra wiring. Use `Random.Advanced.Distributions` when
-## you want:
-##
-## - Any distribution parameterized over your own open-interval uniform source
-##   in `[2^-53, 1 - 2^-53]` (such as `Random.Advanced.Xoshiro.unit_open_f64`,
-##   `Random.Advanced.Philox.unit_open_f64`, `Random.unit_open_f64`, or a custom
-##   quasi-random sequence).
-## - Specialized statistical distributions (`pert`, `neg_bin`, `quantiles`).
-## - Compiled `CountTable`s and direct `*_quantile` / `*_cdf` evaluators for
-##   deterministic quantile evaluation, antithetic variates, or CDF inspection.
+## Construct samplers from an open-interval uniform source such as
+## `Random.unit_open_f64`. A custom source must return a value in
+## `[2^-53, 1 - 2^-53]` and the next state.
 ##
 ## ```roc
+## import rand.Random
 ## import rand.Random.Advanced.Distributions
-## import rand.Random.Advanced.Xoshiro
 ##
-## est = Distributions.pert(Xoshiro.unit_open_f64, { lo: 2.0, mode: 4.0, hi: 12.0 })?
-## { value, .. } = Xoshiro.step(Xoshiro.seed(42), est)
-##
-## q = Distributions.normal_quantile({ mean: 10.0, std_dev: 2.0 })?
-## median = q(0.5)
+## estimate = Distributions.pert(
+##     Random.unit_open_f64,
+##     { lo: 2.0, mode: 4.0, hi: 12.0 },
+## )?
+## sample = Random.step(Random.init({ seed: 42 }), estimate)
 ## ```
+##
+## Use a `*_cdf` function to compute a probability at a value and
+## `*_quantile` to find the value at a probability. Neither consumes
+## random draws. A `CountTable` supports both operations for counts.
 Distributions :: [].{
 
 	## State-threading generator shape accepted and returned by distribution
@@ -42,12 +35,26 @@ Distributions :: [].{
 		cdf : List(F64),
 	}.{
 
-		## Sample a count from an open-interval uniform `u` in `(0, 1)` in `O(log K)` time.
+		## Find the first count with cumulative probability strictly above `u`.
+		## Pass a value in `(0, 1)`. The search takes `O(log K)` time for K entries.
+		##
+		## ```roc
+		## expect {
+		##     table = Distributions.binomial_table({ trials: 10, probability: 0.5 })?
+		##     table.sample_u(0.5) == 5
+		## }
+		## ```
 		sample_u : CountTable, F64 -> U64
 		sample_u = |CountTable.({ lo, hi, n_low, cdf }), u|
 			clamp_u64(n_low + Core.upper_bound_f64(cdf, u), lo, hi)
 
-		## Build a `Generator` sampling from this table using `open_f64`.
+		## Reuse this table for repeated draws. The generator consumes one
+		## uniform value per draw and searches the table in `O(log K)` time.
+		##
+		## ```roc
+		## table = Distributions.binomial_table({ trials: 10, probability: 0.5 })?
+		## heads = table.generator(Random.unit_open_f64)
+		## ```
 		generator : CountTable, Generator(state, F64) -> Generator(state, U64)
 		generator = |CountTable.({ lo, hi, n_low, cdf }), open_f64| {
 			last_idx = cdf.len() - 1
@@ -72,6 +79,11 @@ Distributions :: [].{
 		}
 
 		## Tabulated CDF value `P(X <= n)` (`0.0` below support, `1.0` at or above max).
+		##
+		## ```roc
+		## table = Distributions.binomial_table({ trials: 10, probability: 0.5 })?
+		## at_most_three = table.cdf_at(3)
+		## ```
 		cdf_at : CountTable, U64 -> F64
 		cdf_at = |CountTable.({ n_low, cdf, .. }), n|
 			if n < n_low {
@@ -83,15 +95,36 @@ Distributions :: [].{
 				}
 			}
 
-		## Lowest integer present in the compiled table.
+		## Return the lowest count retained in the table after truncation.
+		##
+		## ```roc
+		## expect {
+		##     table = Distributions.binomial_table({ trials: 10, probability: 0.5, min: 2 })?
+		##     table.min_value() == 2
+		## }
+		## ```
 		min_value : CountTable -> U64
 		min_value = |CountTable.({ n_low, .. })| n_low
 
-		## Highest integer present in the compiled table.
+		## Return the highest count retained in the table after truncation.
+		##
+		## ```roc
+		## expect {
+		##     table = Distributions.binomial_table({ trials: 10, probability: 0.5, max: 8 })?
+		##     table.max_value() == 8
+		## }
+		## ```
 		max_value : CountTable -> U64
-		max_value = |CountTable.({ n_low, cdf, .. })| n_low + cdf.len() - 1
+		max_value = |CountTable.({ n_low, cdf, .. })| n_low + (cdf.len() - 1)
 
-		## Number of tabulated support points.
+		## Return the number of consecutive counts stored in the table.
+		##
+		## ```roc
+		## expect {
+		##     table = Distributions.binomial_table({ trials: 10, probability: 0.5 })?
+		##     table.len() == 11
+		## }
+		## ```
 		len : CountTable -> U64
 		len = |CountTable.({ cdf, .. })| cdf.len()
 	}
@@ -108,6 +141,14 @@ Distributions :: [].{
 		Below(F64),
 		Between({ lo : F64, hi : F64 }),
 	].{
+
+		## Compare bounds by tag and endpoint values.
+		##
+		## ```roc
+		## bounds : Random.Bounds
+		## bounds = Above(0.0)
+		## expect bounds != Unbounded
+		## ```
 		is_eq : _
 	}
 
@@ -211,6 +252,14 @@ Distributions :: [].{
 		Linear,
 		Exponential,
 	].{
+
+		## Check which tail rule a configuration uses.
+		##
+		## ```roc
+		## config : Distributions.QuantilesConfig
+		## config = { knots: [{ p: 0.25, value: 2.0 }, { p: 0.75, value: 6.0 }] }
+		## expect config.tails == Linear
+		## ```
 		is_eq : _
 	}
 
@@ -232,6 +281,10 @@ Distributions :: [].{
 	# --------------------------------------------------------------------------
 
 	## Standard normal distribution `N(0, 1)` via inverse CDF (`1` uniform per sample).
+	##
+	## ```roc
+	## noise = Distributions.standard_normal(Random.unit_open_f64)
+	## ```
 	standard_normal : Generator(state, F64) -> Generator(state, F64)
 	standard_normal = |open_f64|
 		|state| {
@@ -240,6 +293,10 @@ Distributions :: [].{
 		}
 
 	## Standard exponential distribution `Exp(1)` via inverse CDF (`-ln(1 - u)`).
+	##
+	## ```roc
+	## wait = Distributions.standard_exponential(Random.unit_open_f64)
+	## ```
 	standard_exponential : Generator(state, F64) -> Generator(state, F64)
 	standard_exponential = |open_f64|
 		|state| {
@@ -254,6 +311,10 @@ Distributions :: [].{
 	## Bernoulli trial returning `True` with probability `p` in `[0, 1]`.
 	##
 	## Returns `Err(InvalidProbability)` if `p` is NaN or outside `[0, 1]`.
+	##
+	## ```roc
+	## rain = Distributions.bernoulli(Random.unit_open_f64, 0.3)?
+	## ```
 	bernoulli : Generator(state, F64), F64 -> Try(Generator(state, Bool), [InvalidProbability])
 	bernoulli = |open_f64, probability| {
 		if probability.is_nan() or probability < 0.0 or probability > 1.0 {
@@ -271,6 +332,10 @@ Distributions :: [].{
 	##
 	## `P(X = k) = (1 - p)^k * p` with mean `(1 - p) / p`. Saturates at `U64.highest`
 	## for extreme draws. Returns `Err(InvalidProbability)` unless `0 < p <= 1`.
+	##
+	## ```roc
+	## retries = Distributions.geometric(Random.unit_open_f64, 0.8)?
+	## ```
 	geometric : Generator(state, F64), F64 -> Try(Generator(state, U64), [InvalidProbability])
 	geometric = |open_f64, probability| {
 		if !probability.is_finite() or probability <= 0.0 or probability > 1.0 {
@@ -298,49 +363,37 @@ Distributions :: [].{
 	# Continuous parametric distributions & direct quantile / CDF evaluators
 	# --------------------------------------------------------------------------
 
-	## Direct inverse CDF `Q(u)` for `NormalConfig` over `u` in `(0, 1)`.
+	## Return a function that maps a probability in `(0, 1)` to a normal quantile.
+	##
+	## ```roc
+	## percentile = Distributions.normal_quantile({ mean: 50.0, std_dev: 8.0 })?
+	## p90 = percentile(0.9)
+	## ```
 	normal_quantile : NormalConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
 	normal_quantile = |config|
 		match compile_normal(config)? {
 			NormalUnbounded({ mean, std_dev }) =>
-				Ok(|u| mean + std_dev * norm_inv_clamped(u))
-			NormalUpperTail({ mean, std_dev, lo, hi, tail_lo, mass, .. }) =>
+				Ok(|u| normal_value(mean, std_dev, norm_inv_clamped(u)))
+			NormalTruncated({ mean, std_dev, lo, hi, a, b, f_lo, s_hi, mass }) =>
 				Ok(
 					|u| {
-						q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-						z = 0.0 - norm_inv_clamped(q)
-						clamp_f64(mean + std_dev * z, lo, hi)
-					},
-				)
-			NormalTruncated({ mean, std_dev, lo, hi, f_lo, mass, .. }) =>
-				Ok(
-					|u| {
-						up = clamp_open(f_lo + clamp_open(u) * mass)
-						z = norm_inv_clamped(up)
-						clamp_f64(mean + std_dev * z, lo, hi)
+						z = truncated_normal_z(u, a, b, f_lo, s_hi, mass)
+						clamp_f64(normal_value(mean, std_dev, z), lo, hi)
 					},
 				)
 		}
 
-	## Direct CDF `F(x)` for `NormalConfig` (handles truncation via `Math.phi_diff`).
+	## Return a function that computes `P(X <= x)` for this normal distribution.
+	##
+	## ```roc
+	## cdf = Distributions.normal_cdf({ mean: 50.0, std_dev: 8.0 })?
+	## probability = cdf(60.0)
+	## ```
 	normal_cdf : NormalConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
 	normal_cdf = |config|
 		match compile_normal(config)? {
 			NormalUnbounded({ mean, std_dev }) =>
-				Ok(|x| Math.norm_cdf((x - mean) / std_dev))
-			NormalUpperTail({ mean, std_dev, lo, hi, a, mass, .. }) =>
-				Ok(
-					|x|
-						if x.is_nan() {
-							x
-						} else if x <= lo {
-							0.0
-						} else if x >= hi {
-							1.0
-						} else {
-							clamp_f64(Math.phi_diff(a, (x - mean) / std_dev) / mass, 0.0, 1.0)
-						},
-				)
+				Ok(|x| Math.norm_cdf(standardize(x, mean, std_dev)))
 			NormalTruncated({ mean, std_dev, lo, hi, a, mass, .. }) =>
 				Ok(
 					|x|
@@ -351,7 +404,7 @@ Distributions :: [].{
 						} else if x >= hi {
 							1.0
 						} else {
-							clamp_f64(Math.phi_diff(a, (x - mean) / std_dev) / mass, 0.0, 1.0)
+							clamp_f64(Math.phi_diff(a, standardize(x, mean, std_dev)) / mass, 0.0, 1.0)
 						},
 				)
 		}
@@ -361,6 +414,13 @@ Distributions :: [].{
 	## Returns `Err(InvalidParams)` if `mean` is non-finite, `std_dev <= 0`, or `bounds`
 	## is invalid; returns `Err(TruncationMassTooSmall)` if the truncated probability
 	## mass is below `1e-12`.
+	##
+	## ```roc
+	## latency_ms = Distributions.normal(
+	##     Random.unit_open_f64,
+	##     { mean: 50.0, std_dev: 8.0 },
+	## )?
+	## ```
 	normal : Generator(state, F64), NormalConfig -> Try(Generator(state, F64), [InvalidParams, TruncationMassTooSmall])
 	normal = |open_f64, config|
 		match compile_normal(config)? {
@@ -368,54 +428,45 @@ Distributions :: [].{
 				Ok(
 					|state| {
 						{ value: u, state: next_state } = open_f64(state)
-						{ value: mean + std_dev * norm_inv_clamped(u), state: next_state }
+						{ value: normal_value(mean, std_dev, norm_inv_clamped(u)), state: next_state }
 					},
 				)
-			NormalUpperTail({ mean, std_dev, lo, hi, tail_lo, mass, .. }) =>
+			NormalTruncated({ mean, std_dev, lo, hi, a, b, f_lo, s_hi, mass }) =>
 				Ok(
 					|state| {
 						{ value: u, state: next_state } = open_f64(state)
-						q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-						z = 0.0 - norm_inv_clamped(q)
-						{ value: clamp_f64(mean + std_dev * z, lo, hi), state: next_state }
-					},
-				)
-			NormalTruncated({ mean, std_dev, lo, hi, f_lo, mass, .. }) =>
-				Ok(
-					|state| {
-						{ value: u, state: next_state } = open_f64(state)
-						up = clamp_open(f_lo + clamp_open(u) * mass)
-						z = norm_inv_clamped(up)
-						{ value: clamp_f64(mean + std_dev * z, lo, hi), state: next_state }
+						z = truncated_normal_z(u, a, b, f_lo, s_hi, mass)
+						{ value: clamp_f64(normal_value(mean, std_dev, z), lo, hi), state: next_state }
 					},
 				)
 		}
 
-	## Direct inverse CDF `Q(u)` for `LogNormalConfig` over `u` in `(0, 1)`.
+	## Return a function that maps a probability in `(0, 1)` to a log-normal quantile.
+	##
+	## ```roc
+	## percentile = Distributions.log_normal_quantile({ mu: 2.0, sigma: 0.5 })?
+	## p90 = percentile(0.9)
+	## ```
 	log_normal_quantile : LogNormalConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
 	log_normal_quantile = |config|
 		match compile_log_normal(config)? {
 			LogNormalUnbounded({ mu, sigma }) =>
 				Ok(|u| Math.exp(mu + sigma * norm_inv_clamped(u)))
-			LogNormalUpperTail({ mu, sigma, lo, hi, tail_lo, mass, .. }) =>
+			LogNormalTruncated({ mu, sigma, lo, hi, a, b, f_lo, s_hi, mass }) =>
 				Ok(
 					|u| {
-						q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-						z = 0.0 - norm_inv_clamped(q)
-						clamp_f64(Math.exp(mu + sigma * z), lo, hi)
-					},
-				)
-			LogNormalTruncated({ mu, sigma, lo, hi, f_lo, mass, .. }) =>
-				Ok(
-					|u| {
-						up = clamp_open(f_lo + clamp_open(u) * mass)
-						z = norm_inv_clamped(up)
+						z = truncated_normal_z(u, a, b, f_lo, s_hi, mass)
 						clamp_f64(Math.exp(mu + sigma * z), lo, hi)
 					},
 				)
 		}
 
-	## Direct CDF `F(x)` for `LogNormalConfig`.
+	## Return a function that computes `P(X <= x)` for this log-normal distribution.
+	##
+	## ```roc
+	## cdf = Distributions.log_normal_cdf({ mu: 2.0, sigma: 0.5 })?
+	## probability = cdf(10.0)
+	## ```
 	log_normal_cdf : LogNormalConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
 	log_normal_cdf = |config|
 		match compile_log_normal(config)? {
@@ -430,20 +481,6 @@ Distributions :: [].{
 							1.0
 						} else {
 							Math.norm_cdf(((Math.ln(x) ?? -(F64.infinity)) - mu) / sigma)
-						},
-				)
-			LogNormalUpperTail({ mu, sigma, lo, hi, a, mass, .. }) =>
-				Ok(
-					|x|
-						if x.is_nan() {
-							x
-						} else if x <= lo {
-							0.0
-						} else if x >= hi {
-							1.0
-						} else {
-							z = ((Math.ln(x) ?? -(F64.infinity)) - mu) / sigma
-							clamp_f64(Math.phi_diff(a, z) / mass, 0.0, 1.0)
 						},
 				)
 			LogNormalTruncated({ mu, sigma, lo, hi, a, mass, .. }) =>
@@ -467,6 +504,10 @@ Distributions :: [].{
 	## Returns `Err(InvalidParams)` if `mu` is non-finite, `sigma <= 0`, or `bounds`
 	## is invalid; returns `Err(TruncationMassTooSmall)` if the truncated probability
 	## mass on `(0, +inf)` intersected with `bounds` is below `1e-12`.
+	##
+	## ```roc
+	## size = Distributions.log_normal(Random.unit_open_f64, { mu: 2.0, sigma: 0.5 })?
+	## ```
 	log_normal : Generator(state, F64), LogNormalConfig -> Try(Generator(state, F64), [InvalidParams, TruncationMassTooSmall])
 	log_normal = |open_f64, config|
 		match compile_log_normal(config)? {
@@ -477,27 +518,22 @@ Distributions :: [].{
 						{ value: Math.exp(mu + sigma * norm_inv_clamped(u)), state: next_state }
 					},
 				)
-			LogNormalUpperTail({ mu, sigma, lo, hi, tail_lo, mass, .. }) =>
+			LogNormalTruncated({ mu, sigma, lo, hi, a, b, f_lo, s_hi, mass }) =>
 				Ok(
 					|state| {
 						{ value: u, state: next_state } = open_f64(state)
-						q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-						z = 0.0 - norm_inv_clamped(q)
-						{ value: clamp_f64(Math.exp(mu + sigma * z), lo, hi), state: next_state }
-					},
-				)
-			LogNormalTruncated({ mu, sigma, lo, hi, f_lo, mass, .. }) =>
-				Ok(
-					|state| {
-						{ value: u, state: next_state } = open_f64(state)
-						up = clamp_open(f_lo + clamp_open(u) * mass)
-						z = norm_inv_clamped(up)
+						z = truncated_normal_z(u, a, b, f_lo, s_hi, mass)
 						{ value: clamp_f64(Math.exp(mu + sigma * z), lo, hi), state: next_state }
 					},
 				)
 		}
 
-	## Direct inverse CDF `Q(u)` for `ExponentialConfig` over `u` in `(0, 1)`.
+	## Return a function that maps a probability in `(0, 1)` to a exponential quantile.
+	##
+	## ```roc
+	## percentile = Distributions.exponential_quantile({ rate: 0.25 })?
+	## p90 = percentile(0.9)
+	## ```
 	exponential_quantile : ExponentialConfig -> Try((F64 -> F64), [InvalidRate])
 	exponential_quantile = |{ rate }| {
 		if !rate.is_finite() or !(rate > 0.0) {
@@ -506,7 +542,12 @@ Distributions :: [].{
 		Ok(|u| (0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0)) / rate)
 	}
 
-	## Direct CDF `F(x)` for `ExponentialConfig` (`-expm1(-rate * x)` for `x > 0`).
+	## Return a function that computes `P(X <= x)` for this exponential distribution.
+	##
+	## ```roc
+	## cdf = Distributions.exponential_cdf({ rate: 0.25 })?
+	## probability = cdf(2.0)
+	## ```
 	exponential_cdf : ExponentialConfig -> Try((F64 -> F64), [InvalidRate])
 	exponential_cdf = |{ rate }| {
 		if !rate.is_finite() or !(rate > 0.0) {
@@ -527,6 +568,10 @@ Distributions :: [].{
 	## Exponential distribution with rate `rate > 0` (`mean = 1 / rate`).
 	##
 	## Returns `Err(InvalidRate)` if `rate` is non-finite or `<= 0`.
+	##
+	## ```roc
+	## wait = Distributions.exponential(Random.unit_open_f64, { rate: 0.25 })?
+	## ```
 	exponential : Generator(state, F64), ExponentialConfig -> Try(Generator(state, F64), [InvalidRate])
 	exponential = |open_f64, { rate }| {
 		if !rate.is_finite() or !(rate > 0.0) {
@@ -540,7 +585,12 @@ Distributions :: [].{
 		)
 	}
 
-	## Direct inverse CDF `Q(u)` for `TriangularConfig` over `u` in `(0, 1)`.
+	## Return a function that maps a probability in `(0, 1)` to a triangular quantile.
+	##
+	## ```roc
+	## percentile = Distributions.triangular_quantile({ lo: 1.0, mode: 3.0, hi: 8.0 })?
+	## p90 = percentile(0.9)
+	## ```
 	triangular_quantile : TriangularConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
 	triangular_quantile = |config|
 		match compile_triangular_quantile(config)? {
@@ -557,29 +607,29 @@ Distributions :: [].{
 						clamp_f64(x, lo, hi)
 					},
 				)
-			TriUpperTail({ hi, span, rc, t_lo, t_hi, s_hi, mass }) =>
+			TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, s_hi, mass }) =>
 				Ok(
 					|u| {
-						q = clamp_open(s_hi + (1.0 - clamp_open(u)) * mass)
-						clamp_f64(hi - span * sqrt_pos(q * rc), t_lo, t_hi)
-					},
-				)
-			TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, mass }) =>
-				Ok(
-					|u| {
-						up = clamp_open(f_lo + clamp_open(u) * mass)
+						u0 = clamp_open(u)
+						up = f_lo + u0 * mass
 						x =
 							if up < fc {
 								lo + span * sqrt_pos(up * fc)
 							} else {
-								hi - span * sqrt_pos((1.0 - up) * rc)
+								q = s_hi + (1.0 - u0) * mass
+								hi - span * sqrt_pos(q * rc)
 							}
 						clamp_f64(x, t_lo, t_hi)
 					},
 				)
 		}
 
-	## Direct CDF `F(x)` for `TriangularConfig`.
+	## Return a function that computes `P(X <= x)` for this triangular distribution.
+	##
+	## ```roc
+	## cdf = Distributions.triangular_cdf({ lo: 1.0, mode: 3.0, hi: 8.0 })?
+	## probability = cdf(4.0)
+	## ```
 	triangular_cdf : TriangularConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
 	triangular_cdf = |{ lo, hi, mode, bounds }| {
 		if !lo.is_finite() or !hi.is_finite() or !mode.is_finite() or !(lo < hi) or mode < lo or mode > hi {
@@ -595,15 +645,7 @@ Distributions :: [].{
 		if !(t_lo < t_hi) {
 			return Err(TruncationMassTooSmall)
 		}
-		left = mode - lo
-		right = hi - mode
-		fc = left / span
-		if t_lo <= lo and t_hi >= hi {
-			return Ok(|x| if (x.is_nan()) x else tri_cdf(x, lo, hi, mode, span, left, right, fc))
-		}
-		f_lo = tri_cdf(t_lo, lo, hi, mode, span, left, right, fc)
-		f_hi = tri_cdf(t_hi, lo, hi, mode, span, left, right, fc)
-		mass = f_hi - f_lo
+		mass = tri_mass(t_lo, t_hi, lo, hi, mode, span)
 		if !(mass >= min_truncation_mass) {
 			return Err(TruncationMassTooSmall)
 		}
@@ -616,7 +658,7 @@ Distributions :: [].{
 				} else if x >= t_hi {
 					1.0
 				} else {
-					clamp_f64((tri_cdf(x, lo, hi, mode, span, left, right, fc) - f_lo) / mass, 0.0, 1.0)
+					clamp_f64(tri_mass(t_lo, x, lo, hi, mode, span) / mass, 0.0, 1.0)
 				},
 		)
 	}
@@ -625,6 +667,13 @@ Distributions :: [].{
 	##
 	## Returns `Err(InvalidParams)` if parameters or `bounds` are invalid; returns
 	## `Err(TruncationMassTooSmall)` if the surviving mass is below `1e-12`.
+	##
+	## ```roc
+	## duration = Distributions.triangular(
+	##     Random.unit_open_f64,
+	##     { lo: 1.0, mode: 3.0, hi: 8.0 },
+	## )?
+	## ```
 	triangular : Generator(state, F64), TriangularConfig -> Try(Generator(state, F64), [InvalidParams, TruncationMassTooSmall])
 	triangular = |open_f64, config|
 		match compile_triangular_quantile(config)? {
@@ -642,130 +691,86 @@ Distributions :: [].{
 						{ value: clamp_f64(x, lo, hi), state: next_state }
 					},
 				)
-			TriUpperTail({ hi, span, rc, t_lo, t_hi, s_hi, mass }) =>
+			TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, s_hi, mass }) =>
 				Ok(
 					|state| {
 						{ value: u, state: next_state } = open_f64(state)
-						q = clamp_open(s_hi + (1.0 - clamp_open(u)) * mass)
-						{ value: clamp_f64(hi - span * sqrt_pos(q * rc), t_lo, t_hi), state: next_state }
-					},
-				)
-			TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, mass }) =>
-				Ok(
-					|state| {
-						{ value: u, state: next_state } = open_f64(state)
-						up = clamp_open(f_lo + clamp_open(u) * mass)
+						u0 = clamp_open(u)
+						up = f_lo + u0 * mass
 						x =
 							if up < fc {
 								lo + span * sqrt_pos(up * fc)
 							} else {
-								hi - span * sqrt_pos((1.0 - up) * rc)
+								q = s_hi + (1.0 - u0) * mass
+								hi - span * sqrt_pos(q * rc)
 							}
 						{ value: clamp_f64(x, t_lo, t_hi), state: next_state }
 					},
 				)
 		}
 
-	## Direct monotone inverse CDF `Q(u)` for `PertConfig` over `u` in `(0, 1)`.
+	## Return a function that maps a probability in `(0, 1)` to a pert quantile.
+	##
+	## ```roc
+	## percentile = Distributions.pert_quantile({ lo: 2.0, mode: 4.0, hi: 12.0 })?
+	## p90 = percentile(0.9)
+	## ```
 	pert_quantile : PertConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
-	pert_quantile = |config|
-		match compile_pert_quantile(config)? {
-			PertUpperTail({ hi, span, alpha, beta_param, log_beta, t_lo, t_hi, s_lo, s_hi, tail_lo, mass }) =>
-				Ok(
-					|u| {
-						target = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-						s = beta_inv_cdf(target, beta_param, alpha, log_beta, s_lo, s_hi)
-						clamp_f64(hi - span * s, t_lo, t_hi)
-					},
-				)
-			PertLower({ lo, span, alpha, beta_param, log_beta, t_lo, t_hi, u_lo, u_hi, f_lo, mass }) =>
-				Ok(
-					|u| {
-						target = clamp_open(f_lo + clamp_open(u) * mass)
-						t = beta_inv_cdf(target, alpha, beta_param, log_beta, u_lo, u_hi)
-						clamp_f64(lo + span * t, t_lo, t_hi)
-					},
-				)
-		}
-
-	## Direct CDF `F(x)` for `PertConfig`.
-	pert_cdf : PertConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
-	pert_cdf = |{ lo, mode, hi, lambda, bounds }| {
-		if !lo.is_finite() or !mode.is_finite() or !hi.is_finite() or !lambda.is_finite() {
-			return Err(InvalidParams)
-		}
-		if !(lo < hi) or mode < lo or mode > hi or !(lambda > 0.0) {
-			return Err(InvalidParams)
-		}
-		span = hi - lo
-		if !span.is_finite() {
-			return Err(InvalidParams)
-		}
-		(b_lo, b_hi) = parse_bounds(bounds)?
-		t_lo = max_f64(lo, b_lo)
-		t_hi = min_f64(hi, b_hi)
-		if !(t_lo < t_hi) {
-			return Err(TruncationMassTooSmall)
-		}
-		alpha = 1.0 + lambda * ((mode - lo) / span)
-		beta_param = 1.0 + lambda * ((hi - mode) / span)
-		if !alpha.is_finite() or !beta_param.is_finite() {
-			return Err(InvalidParams)
-		}
-		u_lo = clamp_f64((t_lo - lo) / span, 0.0, 1.0)
-		u_hi = clamp_f64((t_hi - lo) / span, 0.0, 1.0)
-		split = (alpha + 1.0) / (alpha + beta_param + 2.0)
-
-		if u_lo > split {
-			tail_lo = Math.inc_beta(1.0 - u_hi, beta_param, alpha)
-			tail_hi = Math.inc_beta(1.0 - u_lo, beta_param, alpha)
-			mass = tail_hi - tail_lo
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|x|
-					if x.is_nan() {
-						x
-					} else if x <= t_lo {
-						0.0
-					} else if x >= t_hi {
-						1.0
-					} else {
-						u = clamp_f64((x - lo) / span, 0.0, 1.0)
-						tail_x = Math.inc_beta(1.0 - u, beta_param, alpha)
-						clamp_f64((tail_hi - tail_x) / mass, 0.0, 1.0)
-					},
-			)
-		} else {
-			f_lo = Math.inc_beta(u_lo, alpha, beta_param)
-			f_hi = Math.inc_beta(u_hi, alpha, beta_param)
-			mass = f_hi - f_lo
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|x|
-					if x.is_nan() {
-						x
-					} else if x <= t_lo {
-						0.0
-					} else if x >= t_hi {
-						1.0
-					} else {
-						u = clamp_f64((x - lo) / span, 0.0, 1.0)
-						clamp_f64((Math.inc_beta(u, alpha, beta_param) - f_lo) / mass, 0.0, 1.0)
-					},
-			)
-		}
+	pert_quantile = |config| {
+		params = compile_pert_quantile(config)?
+		Ok(|u| pert_quantile_at(params, u))
 	}
 
-	## Modified PERT distribution on `[lo, hi]` with peak `mode` and shape `lambda > 0`.
+	## Return a function that computes `P(X <= x)` for this pert distribution.
 	##
-	## Untruncated PERT samples via a scaled Beta draw; truncated PERT inverts the
-	## regularized incomplete beta CDF over `[lo, hi]` intersected with `bounds`.
-	## Use `pert_quantile` when you need a 1-uniform monotone inverse CDF for
-	## untruncated PERT as well.
+	## ```roc
+	## cdf = Distributions.pert_cdf({ lo: 2.0, mode: 4.0, hi: 12.0 })?
+	## probability = cdf(6.0)
+	## ```
+	pert_cdf : PertConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
+	pert_cdf = |config| {
+		{ lo, hi, span, t_lo, t_hi, alpha, beta_param, f_lo, s_lo, mass, interpolation, .. } = compile_pert_quantile(config)?
+		match interpolation {
+			NearUniform(slope) => return Ok(
+				|x| {
+					t = clamp_f64((x - t_lo) / (t_hi - t_lo), 0.0, 1.0)
+					t - slope * t * (1.0 - t)
+				},
+			)
+			General => {}
+		}
+		Ok(
+			|x|
+				if x.is_nan() {
+					x
+				} else if x <= t_lo {
+					0.0
+				} else if x >= t_hi {
+					1.0
+				} else if f_lo > 0.5 {
+					s = Math.inc_beta((hi - x) / span, beta_param, alpha)
+					clamp_f64((s_lo - s) / mass, 0.0, 1.0)
+				} else {
+					f = Math.inc_beta((x - lo) / span, alpha, beta_param)
+					clamp_f64((f - f_lo) / mass, 0.0, 1.0)
+				},
+		)
+	}
+
+	## Draw a value in `[lo, hi]` with the most likely value at `mode`.
+	## Larger positive values of `lambda` concentrate draws near the mode.
+	## It defaults to 4.
+	##
+	## Unbounded sampling uses a scaled beta draw. Truncation uses the
+	## inverse CDF. To map a single probability to an untruncated estimate,
+	## use `pert_quantile`.
+	##
+	## ```roc
+	## hours = Distributions.pert(
+	##     Random.unit_open_f64,
+	##     { lo: 2.0, mode: 4.0, hi: 12.0 },
+	## )?
+	## ```
 	pert : Generator(state, F64), PertConfig -> Try(Generator(state, F64), [InvalidParams, TruncationMassTooSmall])
 	pert = |open_f64, config| {
 		{ lo, mode, hi, lambda, bounds } = config
@@ -810,32 +815,23 @@ Distributions :: [].{
 				},
 			)
 		}
-		match compile_pert_quantile(config)? {
-			PertUpperTail({ hi: p_hi, span: p_span, alpha, beta_param, log_beta, t_lo: p_t_lo, t_hi: p_t_hi, s_lo, s_hi, tail_lo, mass }) =>
-				Ok(
-					|state| {
-						{ value: u, state: next_state } = open_f64(state)
-						target = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-						s = beta_inv_cdf(target, beta_param, alpha, log_beta, s_lo, s_hi)
-						{ value: clamp_f64(p_hi - p_span * s, p_t_lo, p_t_hi), state: next_state }
-					},
-				)
-			PertLower({ lo: p_lo, span: p_span, alpha, beta_param, log_beta, t_lo: p_t_lo, t_hi: p_t_hi, u_lo, u_hi, f_lo, mass }) =>
-				Ok(
-					|state| {
-						{ value: u, state: next_state } = open_f64(state)
-						target = clamp_open(f_lo + clamp_open(u) * mass)
-						t = beta_inv_cdf(target, alpha, beta_param, log_beta, u_lo, u_hi)
-						{ value: clamp_f64(p_lo + p_span * t, p_t_lo, p_t_hi), state: next_state }
-					},
-				)
-		}
+		params = compile_pert_quantile(config)?
+		Ok(
+			|state| {
+				{ value: u, state: next_state } = open_f64(state)
+				{ value: pert_quantile_at(params, u), state: next_state }
+			},
+		)
 	}
 
 	## Gamma distribution with `shape > 0` and `scale > 0` (`mean = shape * scale`).
 	##
 	## Uses Marsaglia-Tsang (2000) with the `u^(1/shape)` boost for `shape < 1`.
 	## Returns `Err(InvalidParams)` if `shape` or `scale` is non-finite or `<= 0`.
+	##
+	## ```roc
+	## amount = Distributions.gamma(Random.unit_open_f64, { shape: 2.5, scale: 4.0 })?
+	## ```
 	gamma : Generator(state, F64), GammaConfig -> Try(Generator(state, F64), [InvalidParams])
 	gamma = |open_f64, { shape, scale }| {
 		if !shape.is_finite() or !scale.is_finite() or !(shape > 0.0) or !(scale > 0.0) {
@@ -865,8 +861,15 @@ Distributions :: [].{
 				|state| {
 					{ value: g, state: state2 } = draw_gamma_ge1(open_f64, state, d, c)
 					{ value: u, state: state3 } = open_f64(state2)
-					factor = Math.exp((Math.ln(clamp_open(u)) ?? 0.0) / shape)
-					{ value: g * factor * scale, state: state3 }
+					exponent = (Math.ln(clamp_open(u)) ?? 0.0) / shape
+					# A subnormal boost can lose all precision before a large
+					# scale brings the final result back into range.
+					value = if exponent < -700.0 and scale > 1.0 {
+						Math.exp(exponent + (Math.ln(scale) ?? 0.0) + (Math.ln(g) ?? -(F64.infinity)))
+					} else {
+						g * Math.exp(exponent) * scale
+					}
+					{ value, state: state3 }
 				},
 			)
 		}
@@ -876,7 +879,15 @@ Distributions :: [].{
 	##
 	## Samples via a ratio of independent Gamma draws (`g1 / (g1 + g2)`), switching to
 	## log-space when either shape is `< 1` to avoid `0 / 0` underflow.
+	## For extreme shapes, rounding in binary64 can produce exactly `0` or `1`.
 	## Returns `Err(InvalidParams)` if `alpha` or `beta` is non-finite or `<= 0`.
+	##
+	## ```roc
+	## click_rate = Distributions.beta(
+	##     Random.unit_open_f64,
+	##     { alpha: 2.0, beta: 8.0 },
+	## )?
+	## ```
 	beta : Generator(state, F64), BetaConfig -> Try(Generator(state, F64), [InvalidParams])
 	beta = |open_f64, { alpha, beta: beta_param }| {
 		if !alpha.is_finite() or !beta_param.is_finite() or !(alpha > 0.0) or !(beta_param > 0.0) {
@@ -889,7 +900,13 @@ Distributions :: [].{
 	# Discrete count distributions & compiled CountTables
 	# --------------------------------------------------------------------------
 
-	## Compile a mode-centred CDF `CountTable` for `PoissonConfig`.
+	## Compile a table of event counts. With `lambda: 0.0`, the only
+	## possible count is zero. A positive `min` then gives `Err(EmptySupport)`.
+	##
+	## ```roc
+	## table = Distributions.poisson_table({ lambda: 3.5 })?
+	## median = table.sample_u(0.5)
+	## ```
 	poisson_table : PoissonConfig -> Try(CountTable, [InvalidParams, EmptySupport, SupportTooWide])
 	poisson_table = |{ lambda, min, max }| {
 		if !lambda.is_finite() or lambda < 0.0 {
@@ -914,10 +931,20 @@ Distributions :: [].{
 	##
 	## Precomputes a mode-centred normalized CDF table (capped at `1_048_576` entries)
 	## and samples in `O(log K)` time via binary search.
+	##
+	## ```roc
+	## arrivals = Distributions.poisson(Random.unit_open_f64, { lambda: 3.5 })?
+	## ```
 	poisson : Generator(state, F64), PoissonConfig -> Try(Generator(state, U64), [InvalidParams, EmptySupport, SupportTooWide])
 	poisson = |open_f64, config| Ok(poisson_table(config)?.generator(open_f64))
 
-	## Compile a mode-centred CDF `CountTable` for `NegBinConfig`.
+	## Compile a negative binomial count table. Set `dispersion` to zero
+	## for the Poisson limit.
+	##
+	## ```roc
+	## table = Distributions.neg_bin_table({ mean: 8.0, dispersion: 0.25 })?
+	## median = table.sample_u(0.5)
+	## ```
 	neg_bin_table : NegBinConfig -> Try(CountTable, [InvalidParams, EmptySupport, SupportTooWide])
 	neg_bin_table = |{ mean, dispersion, min, max }| {
 		if !mean.is_finite() or !dispersion.is_finite() or !(mean > 0.0) or dispersion < 0.0 {
@@ -933,14 +960,28 @@ Distributions :: [].{
 		build_count_table(family, min, max)
 	}
 
-	## Negative binomial distribution (NB2: `variance = mean + dispersion * mean^2`),
-	## truncated to `[min, max]`.
+	## Count events when the variance can exceed the mean.
+	## In the NB2 model, variance is `mean + dispersion * mean^2`.
+	## The mean must be positive and dispersion non-negative.
+	## Dispersion below `1e-9` gives a Poisson distribution with the same mean.
 	##
-	## `dispersion < 1e-9` collapses to `poisson` with `lambda = mean`.
+	## ```roc
+	## arrivals = Distributions.neg_bin(
+	##     Random.unit_open_f64,
+	##     { mean: 8.0, dispersion: 0.25 },
+	## )?
+	## ```
 	neg_bin : Generator(state, F64), NegBinConfig -> Try(Generator(state, U64), [InvalidParams, EmptySupport, SupportTooWide])
 	neg_bin = |open_f64, config| Ok(neg_bin_table(config)?.generator(open_f64))
 
-	## Compile a mode-centred CDF `CountTable` for `BinomialConfig`.
+	## Compile a table of success counts. Both truncation bounds include
+	## their endpoints. If no possible count remains, the constructor
+	## returns `Err(EmptySupport)`.
+	##
+	## ```roc
+	## table = Distributions.binomial_table({ trials: 10, probability: 0.5 })?
+	## median = table.sample_u(0.5)
+	## ```
 	binomial_table : BinomialConfig -> Try(CountTable, [InvalidParams, EmptySupport, SupportTooWide])
 	binomial_table = |{ trials, probability, min, max }| {
 		if !probability.is_finite() or probability < 0.0 or probability > 1.0 {
@@ -967,6 +1008,13 @@ Distributions :: [].{
 	}
 
 	## Binomial distribution `Bin(trials, probability)`, truncated to `[min, max]`.
+	##
+	## ```roc
+	## heads = Distributions.binomial(
+	##     Random.unit_open_f64,
+	##     { trials: 10, probability: 0.5 },
+	## )?
+	## ```
 	binomial : Generator(state, F64), BinomialConfig -> Try(Generator(state, U64), [InvalidParams, EmptySupport, SupportTooWide])
 	binomial = |open_f64, config| Ok(binomial_table(config)?.generator(open_f64))
 
@@ -974,31 +1022,45 @@ Distributions :: [].{
 	# Piecewise quantile interpolation
 	# --------------------------------------------------------------------------
 
-	## Direct inverse CDF `Q(u)` for `QuantilesConfig` over `u` in `(0, 1)`.
+	## Return a function that maps a probability in `(0, 1)` to a custom quantile.
+	##
+	## ```roc
+	## knots = [{ p: 0.25, value: 2.0 }, { p: 0.75, value: 6.0 }]
+	## percentile = Distributions.quantiles_quantile({ knots: knots })?
+	## p90 = percentile(0.9)
+	## ```
 	quantiles_quantile : QuantilesConfig -> Try((F64 -> F64), [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
 	quantiles_quantile = |config|
 		match compile_quantiles(config)? {
 			QuantilesUnbounded(table) =>
-				Ok(|u| q_inv(table, clamp_open(u)))
+				Ok(|u| q_inv(table, clamp_open(u), 1.0 - clamp_open(u)))
 			QuantilesUpperExp({ lo, hi, pm, ym, s_u_1mp, log_scale, surv_hi, mass, .. }) =>
 				Ok(
 					|u| {
-						q = clamp_open(surv_hi + (1.0 - clamp_open(u)) * mass)
+						q = surv_hi + (1.0 - clamp_open(u)) * mass
 						y_out = ym - (Math.ln(q / (1.0 - pm)) ?? 0.0) * s_u_1mp
 						x_out = if (log_scale) Math.exp(y_out) else y_out
 						clamp_f64(x_out, lo, hi)
 					},
 				)
-			QuantilesTruncated({ table, lo, hi, f_lo, mass }) =>
+			QuantilesTruncated({ table, lo, hi, f_lo, s_hi, mass }) =>
 				Ok(
 					|u| {
-						up = clamp_open(f_lo + clamp_open(u) * mass)
-						clamp_f64(q_inv(table, up), lo, hi)
+						u0 = clamp_open(u)
+						up = f_lo + u0 * mass
+						q = s_hi + (1.0 - u0) * mass
+						clamp_f64(q_inv(table, up, q), lo, hi)
 					},
 				)
 		}
 
-	## Direct CDF `F(x)` for `QuantilesConfig`.
+	## Return a function that computes `P(X <= x)` for this custom distribution.
+	##
+	## ```roc
+	## knots = [{ p: 0.25, value: 2.0 }, { p: 0.75, value: 6.0 }]
+	## cdf = Distributions.quantiles_cdf({ knots: knots })?
+	## probability = cdf(4.0)
+	## ```
 	quantiles_cdf : QuantilesConfig -> Try((F64 -> F64), [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
 	quantiles_cdf = |config|
 		match compile_quantiles(config)? {
@@ -1019,7 +1081,7 @@ Distributions :: [].{
 							clamp_f64((surv_lo - surv_x) / mass, 0.0, 1.0)
 						},
 				)
-			QuantilesTruncated({ table, lo, hi, f_lo, mass }) =>
+			QuantilesTruncated({ table, lo, hi, f_lo, mass, .. }) =>
 				Ok(
 					|x|
 						if x.is_nan() {
@@ -1036,6 +1098,11 @@ Distributions :: [].{
 
 	## Distribution defined by piecewise-linear quantile knots with linear or
 	## exponential tails, optional log-scale interpolation, and optional truncation.
+	##
+	## ```roc
+	## knots = [{ p: 0.25, value: 2.0 }, { p: 0.75, value: 6.0 }]
+	## estimate = Distributions.quantiles(Random.unit_open_f64, { knots: knots })?
+	## ```
 	quantiles : Generator(state, F64), QuantilesConfig -> Try(Generator(state, F64), [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
 	quantiles = |open_f64, config|
 		match compile_quantiles(config)? {
@@ -1090,7 +1157,7 @@ Distributions :: [].{
 								} else if u == kb.p {
 									kb.v
 								} else {
-									y = ka.y + (u - ka.p) * (kb.y - ka.y) / (kb.p - ka.p)
+									y = interpolate_y(u, ka.p, kb.p, ka.y, kb.y)
 									if (log_scale) Math.exp(y) else y
 								}
 							}
@@ -1102,18 +1169,20 @@ Distributions :: [].{
 				Ok(
 					|state| {
 						{ value: u, state: next_state } = open_f64(state)
-						q = clamp_open(surv_hi + (1.0 - clamp_open(u)) * mass)
+						q = surv_hi + (1.0 - clamp_open(u)) * mass
 						y_out = ym - (Math.ln(q / (1.0 - pm)) ?? 0.0) * s_u_1mp
 						x_out = if (log_scale) Math.exp(y_out) else y_out
 						{ value: clamp_f64(x_out, lo, hi), state: next_state }
 					},
 				)
-			QuantilesTruncated({ table: { knots, p1, pm, v1, vm, y1, ym, s_l, s_u, s_l_p1, s_u_1mp, log_scale, tails }, lo, hi, f_lo, mass }) => {
+			QuantilesTruncated({ table: { knots, p1, pm, v1, vm, y1, ym, s_l, s_u, s_l_p1, s_u_1mp, log_scale, tails }, lo, hi, f_lo, s_hi, mass }) => {
 				m = knots.len()
 				Ok(
 					|state| {
 						{ value: raw_u, state: next_state } = open_f64(state)
-						u = clamp_open(f_lo + clamp_open(raw_u) * mass)
+						u0 = clamp_open(raw_u)
+						u = f_lo + u0 * mass
+						q = s_hi + (1.0 - u0) * mass
 						val =
 							if u < p1 {
 								y =
@@ -1125,7 +1194,7 @@ Distributions :: [].{
 							} else if u > pm {
 								y =
 									match tails {
-										Exponential => ym - (Math.ln((1.0 - u) / (1.0 - pm)) ?? -(F64.infinity)) * s_u_1mp
+										Exponential => ym - (Math.ln(q / (1.0 - pm)) ?? -(F64.infinity)) * s_u_1mp
 										Linear => ym + (u - pm) * s_u
 									}
 								if (log_scale) Math.exp(y) else y
@@ -1159,7 +1228,7 @@ Distributions :: [].{
 								} else if u == kb.p {
 									kb.v
 								} else {
-									y = ka.y + (u - ka.p) * (kb.y - ka.y) / (kb.p - ka.p)
+									y = interpolate_y(u, ka.p, kb.p, ka.y, kb.y)
 									if (log_scale) Math.exp(y) else y
 								}
 							}
@@ -1173,10 +1242,15 @@ Distributions :: [].{
 	# Weighted mixture of generators
 	# --------------------------------------------------------------------------
 
-	## Sample from a non-empty weighted mixture of generators in `O(log K)` time.
+	## Select a generator by weight in `O(log K)` time, then run it.
+	## Each weight must be finite and non-negative. The sum must be
+	## finite and positive. Otherwise the result is `Err(InvalidWeights)`.
 	##
-	## Zero-weight entries are never selected. Returns `Err(InvalidWeights)` if any
-	## weight is negative or non-finite, or if the total weight is not finite and `> 0`.
+	## ```roc
+	## short = { weight: 3.0, generator: Random.u8 }
+	## long = { weight: 1.0, generator: Random.static(255.U8) }
+	## sizes = Distributions.weighted(Random.unit_open_f64, short, [long])?
+	## ```
 	weighted : Generator(state, F64), { weight : F64, generator : Generator(state, a) }, List({ weight : F64, generator : Generator(state, a) }) -> Try(Generator(state, a), [InvalidWeights])
 	weighted = |open_f64, first, rest| {
 		if !first.weight.is_finite() or first.weight < 0.0 {
@@ -1253,6 +1327,14 @@ Distributions :: [].{
 
 	## Sample from a list of weighted generators, returning `Err(ListWasEmpty)` if the
 	## list is empty or `Err(InvalidWeights)` if the weights are invalid.
+	##
+	## ```roc
+	## entries = [
+	##     { weight: 3.0, generator: Random.static(0.0) },
+	##     { weight: 1.0, generator: Random.f64(1.0, 10.0) },
+	## ]
+	## rain_mm = Distributions.weighted_try(Random.unit_open_f64, entries)?
+	## ```
 	weighted_try : Generator(state, F64), List({ weight : F64, generator : Generator(state, a) }) -> Try(Generator(state, a), [ListWasEmpty, InvalidWeights])
 	weighted_try = |open_f64, entries|
 		match entries {
@@ -1288,13 +1370,14 @@ two_pow_64 = F64.from_bits(0x43f0_0000_0000_0000)
 count_cap : U64
 count_cap = 1_048_576
 
-# Geometric tail cut-off relative to tabulated mass (far below 2^-53).
+# Keep omission below 1e-10 of the smallest open uniform, even when a
+# discrete quantile sits very close to a cumulative probability boundary.
 count_tail_eps : F64
-count_tail_eps = 1e-20
+count_tail_eps = 1e-26
 
 clamp_open : F64 -> F64
 clamp_open = |u|
-	if u < u_min {
+	if u <= 0.0 {
 		u_min
 	} else if u > u_max {
 		u_max
@@ -1382,10 +1465,42 @@ parse_bounds = |bounds|
 # Compiled continuous distribution parameters
 # ==============================================================================
 
+# Truncation rescales the input uniform. The resulting probability can be as
+# small as 2^-53 * min_truncation_mass. Evaluate the smaller tail directly,
+# even when the interval straddles zero, without reapplying the uniform clamp.
+truncated_normal_z : F64, F64, F64, F64, F64, F64 -> F64
+truncated_normal_z = |raw_u, a, b, f_lo, s_hi, mass| {
+	u = clamp_open(raw_u)
+	# When both CDF endpoints nearly coincide, invert the local density
+	# expansion instead. The first correction uses phi'(a)/phi(a) = -a.
+	width = b - a
+	if width < 1e-7 {
+		return a + width * u * (1.0 - 0.5 * a * width * (1.0 - u))
+	}
+	p = f_lo + u * mass
+	if p <= 0.5 {
+		Math.norm_inv_cdf(p) ?? 0.0
+	} else {
+		q = s_hi + (1.0 - u) * mass
+		0.0 - (Math.norm_inv_cdf(q) ?? 0.0)
+	}
+}
+
+normal_value : F64, F64, F64 -> F64
+normal_value = |mean, std_dev, z| {
+	offset = std_dev * z
+	if (offset.is_finite()) mean + offset else std_dev * (z + mean / std_dev)
+}
+
+standardize : F64, F64, F64 -> F64
+standardize = |x, mean, std_dev| {
+	delta = x - mean
+	if (delta.is_finite()) delta / std_dev else x / std_dev - mean / std_dev
+}
+
 CompiledNormal : [
 	NormalUnbounded({ mean : F64, std_dev : F64 }),
-	NormalUpperTail({ mean : F64, std_dev : F64, lo : F64, hi : F64, a : F64, tail_lo : F64, mass : F64 }),
-	NormalTruncated({ mean : F64, std_dev : F64, lo : F64, hi : F64, a : F64, f_lo : F64, mass : F64 }),
+	NormalTruncated({ mean : F64, std_dev : F64, lo : F64, hi : F64, a : F64, b : F64, f_lo : F64, s_hi : F64, mass : F64 }),
 ]
 
 compile_normal : Distributions.NormalConfig -> Try(CompiledNormal, [InvalidParams, TruncationMassTooSmall])
@@ -1397,25 +1512,20 @@ compile_normal = |{ mean, std_dev, bounds }| {
 	if !lo.is_finite() and !hi.is_finite() {
 		return Ok(NormalUnbounded({ mean, std_dev }))
 	}
-	a = if (lo.is_finite()) (lo - mean) / std_dev else -(F64.infinity)
-	b = if (hi.is_finite()) (hi - mean) / std_dev else F64.infinity
+	a = if (lo.is_finite()) standardize(lo, mean, std_dev) else -(F64.infinity)
+	b = if (hi.is_finite()) standardize(hi, mean, std_dev) else F64.infinity
 	mass = Math.phi_diff(a, b)
 	if !(mass >= min_truncation_mass) {
 		return Err(TruncationMassTooSmall)
 	}
-	if a > 0.0 {
-		tail_lo = if (b.is_finite()) Math.norm_cdf(0.0 - b) else 0.0
-		Ok(NormalUpperTail({ mean, std_dev, lo, hi, a, tail_lo, mass }))
-	} else {
-		f_lo = if (a.is_finite()) Math.norm_cdf(a) else 0.0
-		Ok(NormalTruncated({ mean, std_dev, lo, hi, a, f_lo, mass }))
-	}
+	f_lo = Math.norm_cdf(a)
+	s_hi = Math.norm_cdf(0.0 - b)
+	Ok(NormalTruncated({ mean, std_dev, lo, hi, a, b, f_lo, s_hi, mass }))
 }
 
 CompiledLogNormal : [
 	LogNormalUnbounded({ mu : F64, sigma : F64 }),
-	LogNormalUpperTail({ mu : F64, sigma : F64, lo : F64, hi : F64, a : F64, tail_lo : F64, mass : F64 }),
-	LogNormalTruncated({ mu : F64, sigma : F64, lo : F64, hi : F64, a : F64, f_lo : F64, mass : F64 }),
+	LogNormalTruncated({ mu : F64, sigma : F64, lo : F64, hi : F64, a : F64, b : F64, f_lo : F64, s_hi : F64, mass : F64 }),
 ]
 
 compile_log_normal : Distributions.LogNormalConfig -> Try(CompiledLogNormal, [InvalidParams, TruncationMassTooSmall])
@@ -1437,19 +1547,14 @@ compile_log_normal = |{ mu, sigma, bounds }| {
 	if !(mass >= min_truncation_mass) {
 		return Err(TruncationMassTooSmall)
 	}
-	if a > 0.0 {
-		tail_lo = if (b.is_finite()) Math.norm_cdf(0.0 - b) else 0.0
-		Ok(LogNormalUpperTail({ mu, sigma, lo, hi, a, tail_lo, mass }))
-	} else {
-		f_lo = if (a.is_finite()) Math.norm_cdf(a) else 0.0
-		Ok(LogNormalTruncated({ mu, sigma, lo, hi, a, f_lo, mass }))
-	}
+	f_lo = Math.norm_cdf(a)
+	s_hi = Math.norm_cdf(0.0 - b)
+	Ok(LogNormalTruncated({ mu, sigma, lo, hi, a, b, f_lo, s_hi, mass }))
 }
 
 CompiledTriangular : [
 	TriUnbounded({ lo : F64, hi : F64, span : F64, fc : F64, rc : F64 }),
-	TriUpperTail({ hi : F64, span : F64, rc : F64, t_lo : F64, t_hi : F64, s_hi : F64, mass : F64 }),
-	TriTruncated({ lo : F64, hi : F64, span : F64, fc : F64, rc : F64, t_lo : F64, t_hi : F64, f_lo : F64, mass : F64 }),
+	TriTruncated({ lo : F64, hi : F64, span : F64, fc : F64, rc : F64, t_lo : F64, t_hi : F64, f_lo : F64, s_hi : F64, mass : F64 }),
 ]
 
 compile_triangular_quantile : Distributions.TriangularConfig -> Try(CompiledTriangular, [InvalidParams, TruncationMassTooSmall])
@@ -1476,29 +1581,30 @@ compile_triangular_quantile = |{ lo, hi, mode, bounds }| {
 		return Ok(TriUnbounded({ lo, hi, span, fc, rc }))
 	}
 
-	if t_lo >= mode and right > 0.0 {
-		s_lo = ((hi - t_lo) / span) * ((hi - t_lo) / right)
-		s_hi = ((hi - t_hi) / span) * ((hi - t_hi) / right)
-		mass = s_lo - s_hi
-		if !(mass >= min_truncation_mass) {
-			return Err(TruncationMassTooSmall)
-		}
-		Ok(TriUpperTail({ hi, span, rc, t_lo, t_hi, s_hi, mass }))
-	} else {
-		f_lo = tri_cdf(t_lo, lo, hi, mode, span, left, right, fc)
-		f_hi = tri_cdf(t_hi, lo, hi, mode, span, left, right, fc)
-		mass = f_hi - f_lo
-		if !(mass >= min_truncation_mass) {
-			return Err(TruncationMassTooSmall)
-		}
-		Ok(TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, mass }))
+	mass = tri_mass(t_lo, t_hi, lo, hi, mode, span)
+	if !(mass >= min_truncation_mass) {
+		return Err(TruncationMassTooSmall)
 	}
+	f_lo = tri_mass(lo, t_lo, lo, hi, mode, span)
+	s_hi = tri_mass(t_hi, hi, lo, hi, mode, span)
+	Ok(TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, s_hi, mass }))
 }
 
-CompiledPertQuantile : [
-	PertUpperTail({ hi : F64, span : F64, alpha : F64, beta_param : F64, log_beta : F64, t_lo : F64, t_hi : F64, s_lo : F64, s_hi : F64, tail_lo : F64, mass : F64 }),
-	PertLower({ lo : F64, span : F64, alpha : F64, beta_param : F64, log_beta : F64, t_lo : F64, t_hi : F64, u_lo : F64, u_hi : F64, f_lo : F64, mass : F64 }),
-]
+CompiledPertQuantile : {
+	interpolation : [NearUniform(F64), General],
+	lo : F64,
+	hi : F64,
+	span : F64,
+	alpha : F64,
+	beta_param : F64,
+	log_beta : F64,
+	t_lo : F64,
+	t_hi : F64,
+	f_lo : F64,
+	s_lo : F64,
+	s_hi : F64,
+	mass : F64,
+}
 
 compile_pert_quantile : Distributions.PertConfig -> Try(CompiledPertQuantile, [InvalidParams, TruncationMassTooSmall])
 compile_pert_quantile = |{ lo, mode, hi, lambda, bounds }| {
@@ -1523,51 +1629,82 @@ compile_pert_quantile = |{ lo, mode, hi, lambda, bounds }| {
 	if !alpha.is_finite() or !beta_param.is_finite() {
 		return Err(InvalidParams)
 	}
-	u_lo = clamp_f64((t_lo - lo) / span, 0.0, 1.0)
-	u_hi = clamp_f64((t_hi - lo) / span, 0.0, 1.0)
 	log_beta = Math.lgamma(alpha) + Math.lgamma(beta_param) - Math.lgamma(alpha + beta_param)
-	split = (alpha + 1.0) / (alpha + beta_param + 2.0)
-
-	if u_lo > split {
-		s_lo = 1.0 - u_hi
-		s_hi = 1.0 - u_lo
-		tail_lo = Math.inc_beta(s_lo, beta_param, alpha)
-		tail_hi = Math.inc_beta(s_hi, beta_param, alpha)
-		mass = tail_hi - tail_lo
-		if !(mass >= min_truncation_mass) {
-			return Err(TruncationMassTooSmall)
-		}
-		Ok(PertUpperTail({ hi, span, alpha, beta_param, log_beta, t_lo, t_hi, s_lo, s_hi, tail_lo, mass }))
+	f_lo = Math.inc_beta((t_lo - lo) / span, alpha, beta_param)
+	s_lo = Math.inc_beta((hi - t_lo) / span, beta_param, alpha)
+	s_hi = Math.inc_beta((hi - t_hi) / span, beta_param, alpha)
+	mass = if f_lo > 0.5 {
+		s_lo - s_hi
 	} else {
-		f_lo = Math.inc_beta(u_lo, alpha, beta_param)
-		f_hi = Math.inc_beta(u_hi, alpha, beta_param)
-		mass = f_hi - f_lo
-		if !(mass >= min_truncation_mass) {
-			return Err(TruncationMassTooSmall)
-		}
-		Ok(PertLower({ lo, span, alpha, beta_param, log_beta, t_lo, t_hi, u_lo, u_hi, f_lo, mass }))
+		Math.inc_beta((t_hi - lo) / span, alpha, beta_param) - f_lo
 	}
+	if !(mass >= min_truncation_mass) {
+		return Err(TruncationMassTooSmall)
+	}
+	# For a very short interior interval, subtracting two nearly equal
+	# beta CDFs loses precision. Integrate the first-order density in
+	# local coordinates when both the distance ratios and their products
+	# with the exponents are small enough for second-order terms < 1e-14.
+	width = t_hi - t_lo
+	interpolation = if width * alpha < 1e-7 * (t_lo - lo) and width * beta_param < 1e-7 * (hi - t_lo) {
+		l = (alpha - 1.0) * (width / (t_lo - lo))
+		r = (beta_param - 1.0) * (width / (hi - t_lo))
+		NearUniform(0.5 * (l - r))
+	} else {
+		General
+	}
+	Ok({ lo, hi, span, alpha, beta_param, log_beta, t_lo, t_hi, f_lo, s_lo, s_hi, mass, interpolation })
+}
+
+pert_quantile_at : CompiledPertQuantile, F64 -> F64
+pert_quantile_at = |params, raw_u| {
+	{ lo, hi, span, alpha, beta_param, log_beta, t_lo, t_hi, f_lo, s_hi, mass, .. } = params
+	u = clamp_open(raw_u)
+	match params.interpolation {
+		NearUniform(slope) => return t_lo + (t_hi - t_lo) * (u + slope * u * (1.0 - u))
+		General => {}
+	}
+	p = f_lo + u * mass
+	x = if p <= 0.5 {
+		t = beta_inv_cdf(p, alpha, beta_param, log_beta, (t_lo - lo) / span, (t_hi - lo) / span)
+		lo + span * t
+	} else {
+		q = s_hi + (1.0 - u) * mass
+		if alpha == 1.0 {
+			# Even above the median a left mode can put x within an ulp
+			# of lo. Avoid subtracting a reflected value rounded to 1.
+			t = 0.0 - Math.expm1((Math.ln(q) ?? -(F64.infinity)) / beta_param)
+			lo + span * t
+		} else {
+			s = beta_inv_cdf(q, beta_param, alpha, log_beta, (hi - t_hi) / span, (hi - t_lo) / span)
+			hi - span * s
+		}
+	}
+	clamp_f64(x, t_lo, t_hi)
 }
 
 # ==============================================================================
 # Triangular, Gamma, Beta & PERT internals
 # ==============================================================================
 
-tri_cdf : F64, F64, F64, F64, F64, F64, F64, F64 -> F64
-tri_cdf = |x, lo, hi, mode, span, left, right, fc|
-	if x <= lo {
-		0.0
-	} else if x >= hi {
-		1.0
-	} else if x < mode {
-		d = x - lo
-		(d / span) * (d / left)
-	} else if x == mode {
-		fc
+# Integrate each linear piece as a trapezoid. Subtracting two CDFs close to
+# 1 loses most of the significant bits for small upper-tail intervals.
+tri_mass : F64, F64, F64, F64, F64, F64 -> F64
+tri_mass = |a, b, lo, hi, mode, span| {
+	l = min_f64(mode, b)
+	r = max_f64(mode, a)
+	left = if l > a {
+		((l - a) / span) * ((a - lo) / (mode - lo) + (l - lo) / (mode - lo))
 	} else {
-		d = hi - x
-		1.0 - (d / span) * (d / right)
+		0.0
 	}
+	right = if r < b {
+		((b - r) / span) * ((hi - b) / (hi - mode) + (hi - r) / (hi - mode))
+	} else {
+		0.0
+	}
+	left + right
+}
 
 # Draw one Marsaglia-Tsang (2000) Gamma(shape, 1.0) variate for shape >= 1.0 using precomputed (d, c).
 draw_gamma_ge1 : Core.Generator(state, F64), state, F64, F64 -> { value : F64, state : state }
@@ -1616,12 +1753,15 @@ draw_beta_ge1 = |open_f64, state, alpha, d1, c1, beta_param, d2, c2| {
 		} else {
 			draw_gamma_ge1(open_f64, state2, d2, c2)
 		}
-	{ value: g1 / (g1 + g2), state: state3 }
+	sum = g1 + g2
+	# Equal, very large shapes give two finite draws whose sum can overflow.
+	value = if (sum.is_finite()) g1 / sum else (0.5 * g1) / (0.5 * g1 + 0.5 * g2)
+	{ value, state: state3 }
 }
 
 # Draw the log of a unit-scale Gamma variate; avoids underflow for very small shape parameters.
-draw_log_gamma_unit : Core.Generator(state, F64), state, F64, F64, F64 -> { value : F64, state : state }
-draw_log_gamma_unit = |open_f64, state, shape, d, c|
+draw_log_gamma_unit : Core.Generator(state, F64), state, F64, F64, F64, F64 -> { value : F64, state : state }
+draw_log_gamma_unit = |open_f64, state, shape, d, c, scale|
 	if shape == 1.0 {
 		{ value: u, state: next_state } = open_f64(state)
 		e = 0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0)
@@ -1632,7 +1772,9 @@ draw_log_gamma_unit = |open_f64, state, shape, d, c|
 	} else {
 		{ value: g, state: state2 } = draw_gamma_ge1(open_f64, state, d, c)
 		{ value: u, state: state3 } = open_f64(state2)
-		lg = (Math.ln(g) ?? -(F64.infinity)) + (Math.ln(clamp_open(u)) ?? -(F64.infinity)) / shape
+		log_g = Math.ln(g) ?? -(F64.infinity)
+		log_u = Math.ln(clamp_open(u)) ?? -(F64.infinity)
+		lg = if (scale == 1.0) log_g + log_u / shape else log_g * scale + log_u * (scale / shape)
 		{ value: lg, state: state3 }
 	}
 
@@ -1652,14 +1794,17 @@ beta_unit_gen = |open_f64, alpha, beta_param|
 		c1 = 1.0 / sqrt_pos(9.0 * d1)
 		d2 = (if (beta_param > 1.0) beta_param else beta_param + 1.0) - (1.0 / 3.0)
 		c2 = 1.0 / sqrt_pos(9.0 * d2)
+		# With two tiny shapes even log(U) / shape can overflow. Apply the same
+		# scale to both logs until after subtraction to avoid (-inf) - (-inf).
+		scale = if (alpha < 1e-300 and beta_param < 1e-300) 1e-100 else 1.0
 		|state| {
-			{ value: lg1, state: state2 } = draw_log_gamma_unit(open_f64, state, alpha, d1, c1)
-			{ value: lg2, state: state3 } = draw_log_gamma_unit(open_f64, state2, beta_param, d2, c2)
+			{ value: lg1, state: state2 } = draw_log_gamma_unit(open_f64, state, alpha, d1, c1, scale)
+			{ value: lg2, state: state3 } = draw_log_gamma_unit(open_f64, state2, beta_param, d2, c2, scale)
 			val =
 				if lg1 >= lg2 {
-					1.0 / (1.0 + Math.exp(lg2 - lg1))
+					1.0 / (1.0 + Math.exp((lg2 - lg1) / scale))
 				} else {
-					e = Math.exp(lg1 - lg2)
+					e = Math.exp((lg1 - lg2) / scale)
 					e / (1.0 + e)
 				}
 			{ value: val, state: state3 }
@@ -1669,19 +1814,29 @@ beta_unit_gen = |open_f64, alpha, beta_param|
 # Safeguarded Newton-bisection inverse of I_x(a, b) = target on [x_lo, x_hi] subset [0, 1].
 beta_inv_cdf : F64, F64, F64, F64, F64, F64 -> F64
 beta_inv_cdf = |target, a, b, log_beta, x_lo, x_hi| {
+	# Endpoint modes have exact inverse formulas. Use expm1 for a left mode.
+	if a == 1.0 {
+		return 0.0 - Math.expm1((Math.log1p(0.0 - target) ?? -(F64.infinity)) / b)
+	}
+	if b == 1.0 {
+		return Math.exp((Math.ln(target) ?? -(F64.infinity)) / a)
+	}
 	var $lo = x_lo
 	var $hi = x_hi
 	var $x = 0.5 * (x_lo + x_hi)
 	var $iter = 0.U64
 	var $done = False
-	while !$done and $iter < 64 {
+	# Keep Newton iterates inside a shrinking bracket. Absolute probability
+	# errors as small as 1e-15 can overwhelm the entire requested tail.
+	while !$done and $iter < 160 {
 		fx = Math.inc_beta($x, a, b) - target
 		if fx < 0.0 {
 			$lo = $x
 		} else {
 			$hi = $x
 		}
-		if ($hi - $lo) <= 1e-15 * max_f64(1.0, $x) or abs_f64(fx) <= 1e-15 {
+		mid = 0.5 * ($lo + $hi)
+		if mid == $lo or mid == $hi or abs_f64(fx) <= 1e-14 * target {
 			$done = True
 		} else {
 			log_pdf =
@@ -1692,9 +1847,11 @@ beta_inv_cdf = |target, a, b, log_beta, x_lo, x_hi| {
 			$x =
 				if pdf > 0.0 and pdf.is_finite() {
 					cand = $x - fx / pdf
-					if (cand > $lo and cand < $hi) cand else 0.5 * ($lo + $hi)
+					# Give Newton a chance to converge before forcing bracket
+					# reductions. At least 74 bisections remain for slow tails.
+					if (cand > $lo and cand < $hi and ($iter < 12 or $iter % 2 == 0)) cand else mid
 				} else {
-					0.5 * ($lo + $hi)
+					mid
 				}
 		}
 		$iter = $iter + 1
@@ -1848,6 +2005,28 @@ build_count_table = |family, lo, hi| {
 		$i = $i + 1
 	}
 
+	# The forward sum loses the last several upper-tail masses. Rebuild
+	# those thresholds from the right, keeping one table and one search.
+	# For binary64 u the strict test u < F is exact if the threshold is
+	# the smallest representable number >= F. In [0.5,1], 1 - rounded
+	# is exact and tells us when 1 - survival rounded down.
+	var $right = ups_len
+	var $tail = 0.0
+	while $right > 0 {
+		$right = $right - 1
+		$tail = $tail + ($ups.get($right) ?? 0.0)
+		survival = $tail / total
+		if survival > 0.5 {
+			break
+		}
+		rounded = 1.0 - survival
+		threshold = if (1.0 - rounded > survival) F64.from_bits(rounded.to_bits() + 1) else rounded
+		$cdf = match $cdf.set(downs_len + $right, threshold) {
+			Ok(next) => next
+			Err(_) => crash "count table upper tail outside support"
+		}
+	}
+
 	Ok(Distributions.CountTable.({ lo, hi, n_low, cdf: $cdf }))
 }
 
@@ -1872,6 +2051,7 @@ CompiledQuantiles : [
 			lo : F64,
 			hi : F64,
 			f_lo : F64,
+			s_hi : F64,
 			mass : F64,
 		},
 	),
@@ -1986,7 +2166,15 @@ compile_quantiles = |{ knots, log_scale, tails, bounds }| {
 		if !(mass >= min_truncation_mass) {
 			return Err(TruncationMassTooSmall)
 		}
-		Ok(QuantilesTruncated({ table, lo, hi, f_lo, mass }))
+		# An interval crossing the last knot can still reach far into the
+		# exponential tail, where 1 - F(hi) may have rounded to zero.
+		s_hi = if tails == Exponential and hi > vm {
+			y_hi = if (log_scale) (Math.ln(hi) ?? F64.infinity) else hi
+			(1.0 - pm) * Math.exp(0.0 - (y_hi - ym) / s_u_1mp)
+		} else {
+			1.0 - f_hi
+		}
+		Ok(QuantilesTruncated({ table, lo, hi, f_lo, s_hi, mass }))
 	}
 }
 
@@ -2016,8 +2204,8 @@ QuantileTable : {
 	tails : Distributions.TailMode,
 }
 
-q_inv : QuantileTable, F64 -> F64
-q_inv = |t, u| {
+q_inv : QuantileTable, F64, F64 -> F64
+q_inv = |t, u, q| {
 	{ knots, p1, pm, v1, vm, y1, ym, s_l, s_u, s_l_p1, s_u_1mp, log_scale, tails } = t
 	if u < p1 {
 		y =
@@ -2029,7 +2217,7 @@ q_inv = |t, u| {
 	} else if u > pm {
 		y =
 			match tails {
-				Exponential => ym - (Math.ln((1.0 - u) / (1.0 - pm)) ?? -(F64.infinity)) * s_u_1mp
+				Exponential => ym - (Math.ln(q / (1.0 - pm)) ?? -(F64.infinity)) * s_u_1mp
 				Linear => ym + (u - pm) * s_u
 			}
 		if (log_scale) Math.exp(y) else y
@@ -2064,9 +2252,19 @@ q_inv = |t, u| {
 		} else if u == kb.p {
 			kb.v
 		} else {
-			y = ka.y + (u - ka.p) * (kb.y - ka.y) / (kb.p - ka.p)
+			y = interpolate_y(u, ka.p, kb.p, ka.y, kb.y)
 			if (log_scale) Math.exp(y) else y
 		}
+	}
+}
+
+interpolate_y : F64, F64, F64, F64, F64 -> F64
+interpolate_y = |u, pa, pb, ya, yb| {
+	width = yb - ya
+	if width.is_finite() {
+		ya + (u - pa) * width / (pb - pa)
+	} else {
+		ya * ((pb - u) / (pb - pa)) + yb * ((u - pa) / (pb - pa))
 	}
 }
 
@@ -2131,7 +2329,9 @@ q_cdf = |t, x| {
 			kb.p
 		} else {
 			y = if (log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
-			clamp_f64(ka.p + (kb.p - ka.p) * (y - ka.y) / (kb.y - ka.y), ka.p, kb.p)
+			width = kb.y - ka.y
+			scale = if (width.is_finite()) 1.0 else 0.5
+			clamp_f64(ka.p + (kb.p - ka.p) * (scale * y - scale * ka.y) / (scale * kb.y - scale * ka.y), ka.p, kb.p)
 		}
 	}
 }
@@ -2244,6 +2444,61 @@ expect {
 		Err(_) => False
 	}
 	bad and ok
+}
+
+## Truncating at seven standard deviations leaves about 1.28e-12 probability.
+## The rescaled tail may be smaller than the smallest input uniform.
+expect {
+	upper = Distributions.normal_quantile({ bounds: Above(7.0) })?
+	lower = Distributions.normal_quantile({ bounds: Below(-7.0) })?
+	p = Distributions.normal_cdf({ bounds: Above(7.0) })?
+	log_q = Distributions.log_normal_quantile({ bounds: Above(Math.exp(7.0)) })?
+	g = Distributions.normal(fixed_open(0.99999), { bounds: Above(7.0) })?
+	lg = Distributions.log_normal(fixed_open(0.99999), { bounds: Above(Math.exp(7.0)) })?
+	x = upper(0.99999)
+	upper(0.99995) < x and abs_f64(p(x) - 0.99999) < 1e-13
+		and lower(0.00001) < lower(0.00005)
+		and log_q(0.99995) < log_q(0.99999)
+		and g(0).value == x and lg(0).value == log_q(0.99999)
+}
+
+## A truncated right triangle has Q(u) = 1 - (1 - lo) * sqrt(1 - u).
+expect {
+	q = Distributions.triangular_quantile({ mode: 0.0, bounds: Above(0.999998) })?
+	p = Distributions.triangular_cdf({ mode: 0.0, bounds: Above(0.999998) })?
+	g = Distributions.triangular(fixed_open(0.999999), { mode: 0.0, bounds: Above(0.999998) })?
+	abs_f64(q(0.999999) - 0.999999998) < 2e-16
+		and g(0).value == q(0.999999)
+		and abs_f64(p(0.9999985857864376) - 0.5) < 1e-9
+}
+
+## Memorylessness gives Q(u) = 27 - log(1-u) above the last knot.
+expect {
+	knots = [{ p: 0.25, value: 0.0 }, { p: 0.75, value: 2.0 }]
+	q = Distributions.quantiles_quantile({ knots, tails: Exponential, bounds: Above(27.0) })?
+	g = Distributions.quantiles(fixed_open(0.999999), { knots, tails: Exponential, bounds: Above(27.0) })?
+	q(0.99999) < q(0.999999) and abs_f64(q(0.999999) - 40.81551055793552) < 1e-10
+		and g(0).value == q(0.999999)
+}
+
+## For mode = hi the PERT CDF is x^(lambda+1). Also exercise the iterative
+## solver with the polynomial CDF of Beta(2, 2) at the smallest uniform.
+expect {
+	standard = Distributions.pert_quantile({ lo: 0.0, mode: 1.0, hi: 1.0 })?
+	sharp = Distributions.pert_quantile({ lo: 0.0, mode: 1.0, hi: 1.0, lambda: 100.0 })?
+	symmetric = Distributions.pert_quantile({ lo: 0.0, mode: 0.5, hi: 1.0, lambda: 2.0 })?
+	x = symmetric(u_min)
+	abs_f64(standard(u_min) - 0.0006442909720570775) < 1e-16
+		and abs_f64(sharp(u_min) - 0.6950783550384143) < 1e-14
+		and abs_f64(x * x * (3.0 - 2.0 * x) - u_min) < 1e-12 * u_min
+}
+
+## Extreme beta shapes can overflow the sum of gamma draws or both log draws.
+expect {
+	huge = Distributions.beta(test_open_f64, { alpha: 1e308, beta: 1e308 })?
+	tiny = Distributions.beta(test_open_f64, { alpha: 1e-310, beta: 1e-310 })?
+	Core.list(huge, 8)(42).value.all(|x| x == 0.5)
+		and Core.list(tiny, 32)(42).value.all(|x| x >= 0.0 and x <= 1.0)
 }
 
 ## normal and log_normal respect truncation bounds, upper-tail accuracy, and error cases.

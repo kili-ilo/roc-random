@@ -10,6 +10,7 @@ Pcg :: [].{
 		seek_explore_target,
 		seek_walk_target,
 		increment_odd_target,
+		stream_id_target,
 		rewind_negation_target,
 	]
 }
@@ -124,6 +125,23 @@ increment_odd_target = Solve.prove_target({
 	claim: |sequence_id| {
 		increment = sequence_id.shl_wrap(1).bitwise_or(Solve.Uint.of_width(1, 32))
 		increment.bitwise_and(Solve.Uint.of_width(1, 32)).eq(Solve.Uint.of_width(1, 32))
+	},
+})
+
+## Recover the 31-bit index from the increment in any fixed stream group.
+## A left inverse proves injectivity even when adding the default ID wraps.
+## The group mask is arbitrary, so the proof includes group zero (mask zero).
+stream_id_target : Target
+stream_id_target = Solve.prove_target({
+	name: "proof-pcg-stream-index-injective",
+	vars: { stream: Solve.u32, group_mask: Solve.u32 }.Solve,
+	claim: |{ stream, group_mask }| {
+		mask = Solve.Uint.of_width(0x7fff_ffff, 32)
+		base = Solve.Uint.of_width(2_891_336_453, 32).shr_wrap(1)
+		id = base.plus_wrap(stream.bitwise_xor(group_mask))
+		increment = id.shl_wrap(1).bitwise_or(Solve.Uint.of_width(1, 32))
+		decoded = increment.shr_wrap(1).minus_wrap(base).bitwise_xor(group_mask)
+		decoded.bitwise_and(mask).eq(stream.bitwise_and(mask))
 	},
 })
 

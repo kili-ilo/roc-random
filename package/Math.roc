@@ -23,7 +23,7 @@
 ## - `lgamma`: `ln Gamma(x)` via Lanczos (`g = 7, n = 9`) with recurrence for
 ##   `x < 0.5`.
 ## - `inc_beta`: regularised incomplete beta `I_x(a, b)` via modified Lentz
-##   continued fraction.
+##   continued fraction and standardized quadrature for large shapes.
 Math :: [].{
 
 	## Natural logarithm `ln(x)`.
@@ -31,6 +31,10 @@ Math :: [].{
 	## Returns `Err(DomainError)` for `x <= 0.0` or `NaN`, and `Ok(+infinity)`
 	## for `+infinity`. Handles subnormal inputs with error `< 1 ulp` on
 	## `[1e-300, 1e300]`.
+	##
+	## ```roc
+	## log_scale = Math.ln(2.0)?
+	## ```
 	ln : F64 -> Try(F64, [DomainError])
 	ln = |x| {
 		if x.is_nan() or !(x > 0.0) {
@@ -46,6 +50,10 @@ Math :: [].{
 	##
 	## Propagates `NaN`, underflows to `0.0` below `-745.1332191019412`, and
 	## overflows to `+infinity` above `709.782712893384`. Error `< 1 ulp`.
+	##
+	## ```roc
+	## scale = Math.exp(0.5)
+	## ```
 	exp : F64 -> F64
 	exp = |x| {
 		if x.is_nan() {
@@ -62,6 +70,10 @@ Math :: [].{
 	}
 
 	## `e^x - 1` without catastrophic cancellation for small `|x|`.
+	##
+	## ```roc
+	## growth = Math.expm1(1e-12)
+	## ```
 	expm1 : F64 -> F64
 	expm1 = |x| {
 		if x.is_nan() {
@@ -83,6 +95,10 @@ Math :: [].{
 	##
 	## Returns `Err(DomainError)` for `x <= -1.0` or `NaN`, and `Ok(+infinity)`
 	## for `+infinity`.
+	##
+	## ```roc
+	## log_survival = Math.log1p(-1e-12)?
+	## ```
 	log1p : F64 -> Try(F64, [DomainError])
 	log1p = |x| {
 		if x.is_nan() or !(x > -1.0) {
@@ -99,6 +115,10 @@ Math :: [].{
 	## Accurate to roughly `1e-15` absolute everywhere and `1e-14` relative in
 	## the lower tail. Returns `0.0` at `-infinity`, `1.0` at `+infinity`, and
 	## propagates `NaN`.
+	##
+	## ```roc
+	## below_cutoff = Math.norm_cdf(1.96)
+	## ```
 	norm_cdf : F64 -> F64
 	norm_cdf = |x| {
 		if x.is_nan() {
@@ -114,12 +134,25 @@ Math :: [].{
 	##
 	## Reflects to `Phi(-a) - Phi(-b)` when `a > 0.0` to avoid upper-tail
 	## cancellation near `1.0`. Returns `0.0` when `b <= a` and propagates `NaN`.
+	##
+	## ```roc
+	## within_two_std_devs = Math.phi_diff(-2.0, 2.0)
+	## ```
 	phi_diff : F64, F64 -> F64
 	phi_diff = |a, b| {
 		if a.is_nan() or b.is_nan() {
 			F64.nan
 		} else if !(b > a) {
 			0.0
+		} else if b - a < 0.0001 and abs_f64(a) < 40.0 {
+			# Integrate a short interval about its midpoint to avoid subtracting
+			# near-equal CDFs. Include the second and fourth derivatives.
+			d = b - a
+			mid = 0.5 * (a + b)
+			m2 = mid * mid
+			d2 = d * d
+			correction = (m2 - 1.0) / 24.0 + d2 * (m2 * m2 - 6.0 * m2 + 3.0) / 1920.0
+			d * Math.exp(-0.5 * m2 - ln_sqrt_2pi) * (1.0 + d2 * correction)
 		} else if a > 0.0 {
 			Math.norm_cdf(0.0 - a) - Math.norm_cdf(0.0 - b)
 		} else {
@@ -134,6 +167,10 @@ Math :: [].{
 	## exact odd symmetry `norm_inv_cdf(1.0 - u) == -norm_inv_cdf(u)` whenever
 	## `1.0 - u` is exact (including down to `2^-53`). Returns `Err(DomainError)`
 	## for `u <= 0.0`, `u >= 1.0`, or `NaN`.
+	##
+	## ```roc
+	## cutoff = Math.norm_inv_cdf(0.975)?
+	## ```
 	norm_inv_cdf : F64 -> Try(F64, [DomainError])
 	norm_inv_cdf = |u| {
 		if !(u > 0.0 and u < 1.0) {
@@ -152,6 +189,10 @@ Math :: [].{
 	## Uses the Lanczos approximation (`g = 7, n = 9`) with recurrence
 	## `ln Gamma(x) = ln Gamma(x + 1) - ln(x)` for `x < 0.5`. Returns
 	## `+infinity` for `x <= 0.0` or `+infinity`, and propagates `NaN`.
+	##
+	## ```roc
+	## log_factorial_10 = Math.lgamma(11.0)
+	## ```
 	lgamma : F64 -> F64
 	lgamma = |x| {
 		if x.is_nan() {
@@ -177,12 +218,17 @@ Math :: [].{
 		}
 	}
 
-	## Regularised incomplete beta function `I_x(a, b)` for `a > 0.0, b > 0.0`.
+	## Evaluate the beta CDF `I_x(a, b)`. Both shapes must be positive.
+	## Non-positive shapes or any NaN input give NaN. For valid shapes,
+	## `x <= 0` gives zero and `x >= 1` gives one.
 	##
-	## Evaluates via the modified Lentz continued fraction, using
-	## `I_x(a, b) = 1 - I_{1-x}(b, a)` when `x >= (a + 1) / (a + b + 2)`.
-	## Clamps `x <= 0.0` to `0.0` and `x >= 1.0` to `1.0`; returns `NaN` if
-	## any argument is `NaN` or if `a <= 0.0` or `b <= 0.0`.
+	## The implementation uses a continued fraction for ordinary inputs,
+	## a series for small shapes and quadrature for two large shapes.
+	## Log-gamma ratios avoid subtracting nearly equal large values.
+	##
+	## ```roc
+	## below_half = Math.inc_beta(0.5, 2.0, 5.0)
+	## ```
 	inc_beta : F64, F64, F64 -> F64
 	inc_beta = |x, a, b| {
 		if x.is_nan() or a.is_nan() or b.is_nan() or !(a > 0.0) or !(b > 0.0) {
@@ -191,24 +237,106 @@ Math :: [].{
 			0.0
 		} else if x >= 1.0 {
 			1.0
+		} else if (x == 0.5 and a == b) or (a == 1.0 and b == 1.0) {
+			x
+		} else if b == 1.0 {
+			Math.exp(a * ln_pos(x))
+		} else if a == 1.0 {
+			0.0 - Math.expm1(b * log1p_valid(0.0 - x))
+		} else if b < 0.01 and x >= (a + 1.0) / (a + b + 2.0) {
+			0.0 - Math.expm1(beta_small_log(1.0 - x, b, a))
+		} else if a < 0.01 and x < (a + 1.0) / (a + b + 2.0) {
+			Math.exp(beta_small_log(x, a, b))
+		} else if a >= 1e5 and b >= 1e5 {
+			beta_large(x, a, b)
+		} else if b >= 1e5 {
+			beta_skewed(x, a, b, False)
+		} else if a >= 1e5 {
+			beta_skewed(1.0 - x, b, a, True)
 		} else {
-			lbt =
-				Math.lgamma(a + b)
-					- Math.lgamma(a)
-					- Math.lgamma(b)
-					+ a * ln_pos(x)
-					+ b * log1p_valid(0.0 - x)
-			bt = Math.exp(lbt)
-			if x < (a + 1.0) / (a + b + 2.0) {
-				bt * beta_cf_impl(x, a, b) / a
-			} else {
-				1.0 - bt * beta_cf_impl(1.0 - x, b, a) / b
-			}
+			# Absorb division by the leading shape into Gamma(shape+1).
+			# Otherwise the prefactor can underflow before division.
+			lower = x < (a + 1.0) / (a + b + 2.0)
+			(c, d, t) = if (lower) (a, b, x) else (b, a, 1.0 - x)
+			log_scale = beta_log_scale(x, a, b, c, d)
+			fraction = beta_cf_impl(t, c, d)
+			tail = if (log_scale < -680.0) Math.exp(log_scale + ln_pos(fraction)) else Math.exp(log_scale) * fraction
+			if (lower) tail else 1.0 - tail
 		}
 	}
 }
 
 # Floating-point internals -----------------------------------------------------
+
+# Stirling correction for z >= 16, through 1/z^9.
+stirling_correction : F64 -> F64
+stirling_correction = |z| {
+	t = 1.0 / (z * z)
+	(1.0 / 12.0 + t * (-1.0 / 360.0 + t * (1.0 / 1260.0 + t * (-1.0 / 1680.0 + t / 1188.0)))) / z
+}
+
+# log Gamma(z + h) - log Gamma(z), even when z + h rounds to z.
+# Shift both arguments together, then difference Stirling's expansion
+# term by term. This path is for small h relative to the larger argument.
+log_gamma_delta : F64, F64 -> F64
+log_gamma_delta = |var $z, h| {
+	var $shift = 0.0
+	while $z < 16.0 {
+		ratio = h / $z
+		$shift = $shift - (if (ratio.is_finite()) log1p_valid(ratio) else ln_pos(h) - ln_pos($z))
+		$z = $z + 1.0
+	}
+	z = $z
+	r = log1p_valid(h / z)
+	main = h * (ln_pos(z) - 1.0) + (z + h - 0.5) * r
+	# (z+h)^(-k) - z^(-k) = z^(-k) * expm1(-k*r).
+	t = 1.0 / (z * z)
+	diff = Math.expm1(0.0 - r) / 12.0
+		+ t * (0.0 - Math.expm1(-3.0 * r) / 360.0
+			+ t * (Math.expm1(-5.0 * r) / 1260.0 - t * Math.expm1(-7.0 * r) / 1680.0))
+	$shift + main + diff / z
+}
+
+# For tiny a the lower CDF may round to 1. Integrate the binomial
+# expansion of (1-t)^(b-1), keeping the leading 1 out of the sum.
+# Here x < (1+a)/(2+a+b), so b*x <= 1.01 and x < 0.51.
+beta_small_log : F64, F64, F64 -> F64
+beta_small_log = |x, a, b| {
+	var $term = a * (1.0 - b) * x / (a + 1.0)
+	var $sum = $term
+	var $i = 2.0
+	while $i <= 64.0 and abs_f64($term) > 1e-16 * a {
+		$term = $term * (($i - b) * x / $i) * ((a + $i - 1.0) / (a + $i))
+		$sum = $sum + $term
+		$i = $i + 1.0
+	}
+	log_gamma_delta(b, a) - log_gamma_delta(1.0, a) + a * ln_pos(x) + log1p_valid($sum)
+}
+
+# log(x^a (1-x)^b / (c B(a,b))). Near the mean, cancel both linear
+# terms algebraically instead of subtracting logs of order n log(n).
+beta_log_scale : F64, F64, F64, F64, F64 -> F64
+beta_log_scale = |x, a, b, c, d| {
+	n = a + b
+	if a >= 16.0 and b >= 16.0 {
+		delta = b * x - a * (1.0 - x)
+		power = if abs_f64(delta) < 0.25 * a and abs_f64(delta) < 0.25 * b {
+			0.0 - a * log_remainder(delta / a) - b * log_remainder(0.0 - delta / b)
+		} else {
+			a * ln_pos(x * (n / a)) + b * ln_pos((1.0 - x) * (n / b))
+		}
+		return power + 0.5 * ln_pos(d / (c * n)) - ln_sqrt_2pi
+			+ stirling_correction(n) - stirling_correction(a) - stirling_correction(b)
+	}
+	base = if d >= 16.0 {
+		log_gamma_delta(d, c) - Math.lgamma(c + 1.0)
+	} else if c >= 16.0 {
+		log_gamma_delta(c, d) - Math.lgamma(d) - ln_pos(c)
+	} else {
+		Math.lgamma(n) - Math.lgamma(d) - Math.lgamma(c + 1.0)
+	}
+	base + a * ln_pos(x) + b * log1p_valid(0.0 - x)
+}
 
 abs_f64 : F64 -> F64
 abs_f64 = |x| F64.from_bits(x.to_bits().bitwise_and(0x7FFF_FFFF_FFFF_FFFF))
@@ -343,14 +471,7 @@ ln_pos = |x0| {
 log1p_valid : F64 -> F64
 log1p_valid = |x| {
 	if x >= log1p_lo and x <= log1p_hi {
-		s = x / (2.0 + x)
-		z = s * s
-		w = z * z
-		t1 = w * (lg2 + w * (lg4 + w * lg6))
-		t2 = z * (lg1 + w * (lg3 + w * (lg5 + w * lg7)))
-		r = t2 + t1
-		hfsq = 0.5 * x * x
-		x - (hfsq - s * (hfsq + r))
+		x - log_remainder(x)
 	} else if x >= two_pow_53 {
 		ln_pos(x)
 	} else {
@@ -587,6 +708,117 @@ norm_inv_lower = |p| {
 
 # Special-function internals ---------------------------------------------------
 
+# x - log(1+x) in the reduced domain of log1p_valid. The standardized
+# integration below stays within this domain since |x| < 0.14.
+log_remainder : F64 -> F64
+log_remainder = |x| {
+	s = x / (2.0 + x)
+	z = s * s
+	w = z * z
+	r = w * (lg2 + w * (lg4 + w * lg6)) + z * (lg1 + w * (lg3 + w * (lg5 + w * lg7)))
+	hfsq = 0.5 * x * x
+	hfsq - s * (hfsq + r)
+}
+
+# Set n = a+b, k = sqrt(ab/n), x = (a + k*z)/n. The beta density
+# in z is nearly standard normal. Its two linear log terms cancel exactly.
+beta_density_z : F64, F64, F64, F64, F64 -> F64
+beta_density_z = |z, a, b, k, log_norm| {
+	l = z * (k / a)
+	r = 0.0 - z * (k / b)
+	Math.exp(log_norm - a * log_remainder(l) - b * log_remainder(r)) / ((1.0 + l) * (1.0 + r))
+}
+
+beta_large : F64, F64, F64 -> F64
+beta_large = |x, a, b| {
+	k = (if (a <= b) a / (1.0 + a / b) else b / (1.0 + b / a)).sqrt()
+	z = if (a == b) (2.0 * x - 1.0) * (a / k) else (b * x - a * (1.0 - x)) / k
+	# Stirling's leading correction. The omitted 1/(360 a^3) term is
+	# below 3e-18 at the minimum shape handled here.
+	log_norm = (1.0 / (a + b) - 1.0 / a - 1.0 / b) / 12.0 - ln_sqrt_2pi
+	# Integrate away from the mean in the requested tail using eight-point
+	# Gauss-Legendre panels. Shorter steps follow the steeper density there.
+	dir = if (z < 0.0) -1.0 else 1.0
+	var $t = abs_f64(z)
+	var $sum = 0.0
+	var $done = False
+	while !$done and $t < 42.0 {
+		h = if ($t < 2.0) 0.5 else 1.0 / $t
+		mid = dir * ($t + h)
+		var $panel = 0.0
+		for (node, weight) in [
+			(0.1834346424956498, 0.362683783378362),
+			(0.525532409916329, 0.31370664587788727),
+			(0.7966664774136267, 0.22238103445337448),
+			(0.9602898564975363, 0.10122853629037626),
+		] {
+			below = beta_density_z(mid - h * node, a, b, k, log_norm)
+			above = beta_density_z(mid + h * node, a, b, k, log_norm)
+			$panel = $panel + weight * (below + above)
+		}
+		$sum = $sum + h * $panel
+		$done = h * $panel <= 1e-16 * $sum
+		$t = $t + 2.0 * h
+	}
+	if (z < 0.0) $sum else 1.0 - $sum
+}
+
+# Here a < 1e5 <= b. Evaluate log Gamma(b+a) - log Gamma(b) by differencing
+# Stirling's formula analytically. The two individual values may be infinite.
+beta_skewed : F64, F64, F64, Bool -> F64
+beta_skewed = |x, a, b, reflect| {
+	if x >= 1.0 {
+		return if (reflect) 0.0 else 1.0
+	}
+	n = a + b
+	log_scale =
+		a * ln_pos(b * x) - Math.lgamma(a + 1.0)
+			+ (n - 0.5) * log1p_valid(a / b) - a
+			+ b * log1p_valid(0.0 - x) - (a / b) / (12.0 * n)
+	scale = Math.exp(log_scale)
+	if x < (a + 1.0) / (n + 2.0) {
+		p = scale * beta_cf_impl(x, a, b)
+		if (reflect) 1.0 - p else p
+	} else {
+		q = if (scale == 0.0) 0.0 else scale * a / beta_upper_denominator(x, a, b)
+		if (reflect) q else 1.0 - q
+	}
+}
+
+# Lentz's fraction for the reflected tail usually starts with
+# 1 - (a + b)*(1 - x)/(b + 1), which can round to zero for tiny x.
+# Contract each pair of terms and scale denominator i by b + 2i. This
+# keeps the leading subtraction in terms of (a + b)*x even at 1e-308.
+beta_upper_denominator : F64, F64, F64 -> F64
+beta_upper_denominator = |x, a, b| {
+	n = a + b
+	var $h = (n * x + (1.0 - a)) * (b / (b + 1.0))
+	var $c = $h
+	var $d = 0.0
+	var $i = 1.0
+	while $i <= 3000.0 {
+		i = $i
+		w = b + 2.0 * i
+		l = ((b + i - 1.0) / (w - 1.0)) * (1.0 - x)
+		r = ((n + i - 1.0) / (w - 1.0)) * (1.0 - x)
+		num = l * r * i * (a - i)
+		diag =
+			((b + i) / (w + 1.0)) * ((n + i) * x)
+				+ (2.0 * i + 1.0 - a) * (b / (w + 1.0))
+				+ (3.0 * i + 2.0 - a) * (i / (w + 1.0))
+				+ i * (a - i) * (1.0 - x) / (w - 1.0)
+		$d = 1.0 / (diag + num * $d)
+		$c = diag + num / $c
+		change = $d * $c
+		$h = $h * change
+		if abs_f64(change - 1.0) < 3e-16 {
+			return $h
+		}
+		$i = i + 1.0
+	}
+	$h
+}
+
 # Modified Lentz continued fraction for the incomplete beta function.
 beta_cf_impl : F64, F64, F64 -> F64
 beta_cf_impl = |x, a, b| {
@@ -603,13 +835,13 @@ beta_cf_impl = |x, a, b| {
 	var $done = False
 	while !$done and $m <= 3000.0 {
 		m2 = 2.0 * $m
-		aa = $m * (b - $m) * x / ((qam + m2) * (a + m2))
+		aa = $m * ((b - $m) * x) / ((qam + m2) * (a + m2))
 		d1 = 1.0 + aa * $d
 		$d = 1.0 / (if (abs_f64(d1) < tiny) tiny else d1)
 		c1 = 1.0 + aa / $c
 		$c = if (abs_f64(c1) < tiny) tiny else c1
 		$h = $h * $d * $c
-		aa2 = 0.0 - (a + $m) * (qab + $m) * x / ((a + m2) * (qap + m2))
+		aa2 = 0.0 - (a + $m) * ((qab + $m) * x) / ((a + m2) * (qap + m2))
 		d2 = 1.0 + aa2 * $d
 		$d = 1.0 / (if (abs_f64(d2) < tiny) tiny else d2)
 		c2 = 1.0 + aa2 / $c
@@ -877,6 +1109,38 @@ expect {
 		and Math.lgamma(0.0) == F64.infinity
 		and Math.lgamma(F64.infinity) == F64.infinity
 		and Math.lgamma(F64.nan).is_nan()
+}
+
+## Short normal intervals retain the mass predicted by the density at zero.
+expect abs_f64(Math.phi_diff(0.0, 1e-11) - 3.989422804014327e-12) < 1e-26
+
+## I(0.5, a, a) = 0.5. Check the neighbourhood as well as the exact identity.
+expect {
+	[1e5, 1e8, 1e11, 1e12].all(
+		|a| {
+			d = 0.25 / a.sqrt()
+			left = Math.inc_beta(0.5 - d, a, a)
+			right = Math.inc_beta(0.5 + d, a, a)
+			Math.inc_beta(0.5, a, a) == 0.5
+				and left > 0.23 and left < 0.25
+				and abs_f64(left + right - 1.0) < 1e-9
+		},
+	)
+}
+
+## Beta(2, b) has survival (1 + bx)*(1 - x)^b, even where 1 - x rounds to 1.
+expect {
+	b = 1e308
+	[1e-308, 5e-308].all(
+		|x| abs_f64(Math.inc_beta(x, 2.0, b) - (1.0 - (1.0 + b * x) * Math.exp(0.0 - b * x))) < 1e-13,
+	) and Math.inc_beta(0.5, b, 2.0) == 0.0
+}
+
+## For equal subnormal shapes the mass is split equally between the endpoints.
+expect {
+	tiny = F64.from_bits(1)
+	abs_f64(Math.inc_beta(0.25, tiny, tiny) - 0.5) < 1e-12
+		and abs_f64(Math.inc_beta(0.75, tiny, tiny) - 0.5) < 1e-12
 }
 
 ## inc_beta matches closed-form beta CDF values and reflection symmetry I_x(a, b) + I_{1-x}(b, a) = 1.
