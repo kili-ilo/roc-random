@@ -18,8 +18,8 @@
 ## - `norm_cdf`, `phi_diff`: standard normal CDF and reflection-safe tail
 ##   differences (Marsaglia Mills-ratio Taylor series and Laplace continued
 ##   fraction).
-## - `norm_inv_cdf`: standard normal quantile (Acklam rational approximation
-##   plus one Halley step) with exact odd symmetry around `0.5`.
+## - `norm_inv_cdf`: standard normal quantile (Wichura AS 241 rational
+##   approximation) with exact odd symmetry around `0.5`.
 ## - `lgamma`: `ln Gamma(x)` via Lanczos (`g = 7, n = 9`) with recurrence for
 ##   `x < 0.5`.
 ## - `inc_beta`: regularised incomplete beta `I_x(a, b)` via modified Lentz
@@ -129,8 +129,8 @@ Math :: [].{
 
 	## Standard normal quantile `Phi^-1(u)` for `u` in `(0.0, 1.0)`.
 	##
-	## Uses Acklam's rational approximation refined by one Halley step against
-	## `norm_cdf`. Evaluates the upper half by reflecting `1.0 - u`, giving
+	## Uses Wichura's Algorithm AS 241 (`PPND16`) full-precision rational
+	## approximation. Evaluates the upper half by reflecting `1.0 - u`, giving
 	## exact odd symmetry `norm_inv_cdf(1.0 - u) == -norm_inv_cdf(u)` whenever
 	## `1.0 - u` is exact (including down to `2^-53`). Returns `Err(DomainError)`
 	## for `u <= 0.0`, `u >= 1.0`, or `NaN`.
@@ -162,10 +162,16 @@ Math :: [].{
 			Math.lgamma(x + 1.0) - ln_pos(x)
 		} else {
 			y = x - 1.0
-			a = lanczos_coefs.fold(
-				(0.99999999999980993, 1.0),
-				|(acc, i), coef| (acc + coef / (y + i), i + 1.0),
-			).0
+			a =
+				0.99999999999980993
+					+ 676.5203681218851 / (y + 1.0)
+					- 1259.1392167224028 / (y + 2.0)
+					+ 771.32342877765313 / (y + 3.0)
+					- 176.61502916214059 / (y + 4.0)
+					+ 12.507343278686905 / (y + 5.0)
+					- 0.13857109526572012 / (y + 6.0)
+					+ 9.9843695780195716e-6 / (y + 7.0)
+					+ 1.5056327351493116e-7 / (y + 8.0)
 			t = y + 7.5
 			0.9189385332046727 + (y + 0.5) * ln_pos(t) - t + ln_pos(a)
 		}
@@ -226,9 +232,6 @@ scalbn = |y, k| {
 # Round half away from zero to `I64` (`|x| < 2^62`).
 round_half_away_i64 : F64 -> I64
 round_half_away_i64 = |x| if (x >= 0.0) (x + 0.5).to_i64_wrap() else 0 - (0.5 - x).to_i64_wrap()
-
-two_pow_52 : F64
-two_pow_52 = 4503599627370496.0
 
 two_pow_53 : F64
 two_pow_53 = 9007199254740992.0
@@ -357,50 +360,10 @@ log1p_valid = |x| {
 	}
 }
 
-# Correctly rounded `sqrt(x)` for finite `x > 0`.
-# Writes `x = M * 2^E` (`M` in `[2^52, 2^54)`, `E` even), takes `N = M * 2^52`,
-# and finds the 53-bit `R = round(sqrt(N))` via float Newton seed plus exact
-# integer fix-up.
-sqrt_pos : F64 -> F64
-sqrt_pos = |x| {
-	b = x.to_bits()
-	ef = b.shr_zf_wrap(52).bitwise_and(0x7FF)
-	frac = b.bitwise_and(0x000F_FFFF_FFFF_FFFF)
-	(m1, e1) = if ef == 0 {
-		shift = frac.count_leading_zero_bits() - 11
-		(frac.shl_wrap(shift), -1074.I64 - shift.to_i64())
-	} else {
-		(frac.bitwise_or(0x0010_0000_0000_0000), ef.to_i64_wrap() - 1075)
-	}
-	(m, e) = if (e1.bitwise_and(1) != 0) (m1.shl_wrap(1), e1 - 1) else (m1, e1)
-	mf = m.to_f64() * 2.220446049250313e-16
-	var $y = (1.0 + mf) * 0.5
-	var $i = 0.U8
-	while $i < 6 {
-		$y = 0.5 * ($y + mf / $y)
-		$i = $i + 1
-	}
-	n = m.to_u128().shl_wrap(52)
-	var $r = ($y * two_pow_52).to_u64_wrap().to_u128()
-	while $r * $r > n {
-		$r = $r - 1
-	}
-	while ($r + 1) * ($r + 1) <= n {
-		$r = $r + 1
-	}
-	r_rounded = if (n - $r * $r > $r) $r + 1 else $r
-	f0 = (e - 52) // 2
-	(rr, f) = if (r_rounded == 0x0020_0000_0000_0000) (0x0010_0000_0000_0000.U128, f0 + 1) else (r_rounded, f0)
-	F64.from_bits((f + 52 + 1023).to_u64_wrap().shl_wrap(52).bitwise_or(rr.to_u64_wrap().bitwise_and(0x000F_FFFF_FFFF_FFFF)))
-}
-
 # Normal distribution internals ------------------------------------------------
 
 ln_sqrt_2pi : F64
 ln_sqrt_2pi = 0.9189385332046728
-
-sqrt_2pi : F64
-sqrt_2pi = 2.5066282746310002
 
 # Upper tail `Q(t) = 1 - Phi(t)` for `t >= 0` as Mills ratio `R(t) * phi(t)`.
 upper_tail : F64 -> F64
@@ -452,101 +415,177 @@ mills_cf = |t, terms| {
 	1.0 / (t + $acc)
 }
 
-acklam_a1 : F64
-acklam_a1 = -3.969683028665376e+01
+as241_a0 : F64
+as241_a0 = 3.3871328727963666080e0
 
-acklam_a2 : F64
-acklam_a2 = 2.209460984245205e+02
+as241_a1 : F64
+as241_a1 = 1.3314166789178437745e2
 
-acklam_a3 : F64
-acklam_a3 = -2.759285104469687e+02
+as241_a2 : F64
+as241_a2 = 1.9715909503065514427e3
 
-acklam_a4 : F64
-acklam_a4 = 1.383577518672690e+02
+as241_a3 : F64
+as241_a3 = 1.3731693765509461125e4
 
-acklam_a5 : F64
-acklam_a5 = -3.066479806614716e+01
+as241_a4 : F64
+as241_a4 = 4.5921953931549871457e4
 
-acklam_a6 : F64
-acklam_a6 = 2.506628277459239e+00
+as241_a5 : F64
+as241_a5 = 6.7265770927008700853e4
 
-acklam_b1 : F64
-acklam_b1 = -5.447609879822406e+01
+as241_a6 : F64
+as241_a6 = 3.3430575583588128105e4
 
-acklam_b2 : F64
-acklam_b2 = 1.615858368580409e+02
+as241_a7 : F64
+as241_a7 = 2.5090809287301226727e3
 
-acklam_b3 : F64
-acklam_b3 = -1.556989798598866e+02
+as241_b1 : F64
+as241_b1 = 4.2313330701600911252e1
 
-acklam_b4 : F64
-acklam_b4 = 6.680131188771972e+01
+as241_b2 : F64
+as241_b2 = 6.8718700749205790830e2
 
-acklam_b5 : F64
-acklam_b5 = -1.328068155288572e+01
+as241_b3 : F64
+as241_b3 = 5.3941960214247511077e3
 
-acklam_c1 : F64
-acklam_c1 = -7.784894002430293e-03
+as241_b4 : F64
+as241_b4 = 2.1213794301586595867e4
 
-acklam_c2 : F64
-acklam_c2 = -3.223964580411365e-01
+as241_b5 : F64
+as241_b5 = 3.9307895800092710610e4
 
-acklam_c3 : F64
-acklam_c3 = -2.400758277161838e+00
+as241_b6 : F64
+as241_b6 = 2.8729085735721942674e4
 
-acklam_c4 : F64
-acklam_c4 = -2.549732539343734e+00
+as241_b7 : F64
+as241_b7 = 5.2264952788528545610e3
 
-acklam_c5 : F64
-acklam_c5 = 4.374664141464968e+00
+as241_c0 : F64
+as241_c0 = 1.42343711074968357734e0
 
-acklam_c6 : F64
-acklam_c6 = 2.938163982698783e+00
+as241_c1 : F64
+as241_c1 = 4.63033784615654529590e0
 
-acklam_d1 : F64
-acklam_d1 = 7.784695709041462e-03
+as241_c2 : F64
+as241_c2 = 5.76949722146069140550e0
 
-acklam_d2 : F64
-acklam_d2 = 3.224671290700398e-01
+as241_c3 : F64
+as241_c3 = 3.64784832476320460504e0
 
-acklam_d3 : F64
-acklam_d3 = 2.445134137142996e+00
+as241_c4 : F64
+as241_c4 = 1.27045825245236838258e0
 
-acklam_d4 : F64
-acklam_d4 = 3.754408661907416e+00
+as241_c5 : F64
+as241_c5 = 2.41780725177450611770e-1
 
-# `Phi^-1(p)` for `p` in `(0, 0.5]`: Acklam rational approximation plus one
-# Halley refinement step.
+as241_c6 : F64
+as241_c6 = 2.27238449892691845833e-2
+
+as241_c7 : F64
+as241_c7 = 7.74545014278341407640e-4
+
+as241_d1 : F64
+as241_d1 = 2.05319162663775882187e0
+
+as241_d2 : F64
+as241_d2 = 1.67638483018380384940e0
+
+as241_d3 : F64
+as241_d3 = 6.89767334985100004550e-1
+
+as241_d4 : F64
+as241_d4 = 1.48103976427480074590e-1
+
+as241_d5 : F64
+as241_d5 = 1.51986665636164571966e-2
+
+as241_d6 : F64
+as241_d6 = 5.47593808499534494600e-4
+
+as241_d7 : F64
+as241_d7 = 1.05075007164441684324e-9
+
+as241_e0 : F64
+as241_e0 = 6.65790464350110377720e0
+
+as241_e1 : F64
+as241_e1 = 5.46378491116411436990e0
+
+as241_e2 : F64
+as241_e2 = 1.78482653991729133580e0
+
+as241_e3 : F64
+as241_e3 = 2.96560571828504891230e-1
+
+as241_e4 : F64
+as241_e4 = 2.65321895265761230930e-2
+
+as241_e5 : F64
+as241_e5 = 1.24266094738807843860e-3
+
+as241_e6 : F64
+as241_e6 = 2.71155556874348757815e-5
+
+as241_e7 : F64
+as241_e7 = 2.01033439929228813265e-7
+
+as241_f1 : F64
+as241_f1 = 5.99832206555887937690e-1
+
+as241_f2 : F64
+as241_f2 = 1.36929880922735805310e-1
+
+as241_f3 : F64
+as241_f3 = 1.48753612908506148525e-2
+
+as241_f4 : F64
+as241_f4 = 7.86869131145613259100e-4
+
+as241_f5 : F64
+as241_f5 = 1.84631831751005468180e-5
+
+as241_f6 : F64
+as241_f6 = 1.42151175831644588870e-7
+
+as241_f7 : F64
+as241_f7 = 2.04426310338993978564e-15
+
+# `Phi^-1(p)` for `p` in `(0, 0.5]`: Wichura Algorithm AS 241 (`PPND16`,
+# Applied Statistics 1988, 37(3):477-484), evaluated via even-odd Horner.
 norm_inv_lower : F64 -> F64
 norm_inv_lower = |p| {
-	x0 = if p < 0.02425 {
-		q = sqrt_pos(-2.0 * ln_pos(p))
-		(((((acklam_c1 * q + acklam_c2) * q + acklam_c3) * q + acklam_c4) * q + acklam_c5) * q + acklam_c6)
-			/ ((((acklam_d1 * q + acklam_d2) * q + acklam_d3) * q + acklam_d4) * q + 1.0)
-	} else {
+	if p >= 0.075 {
 		q = p - 0.5
-		r = q * q
-		(((((acklam_a1 * r + acklam_a2) * r + acklam_a3) * r + acklam_a4) * r + acklam_a5) * r + acklam_a6) * q
-			/ (((((acklam_b1 * r + acklam_b2) * r + acklam_b3) * r + acklam_b4) * r + acklam_b5) * r + 1.0)
+		r = 0.180625 - q * q
+		r2 = r * r
+		num = (((as241_a6 * r2 + as241_a4) * r2 + as241_a2) * r2 + as241_a0)
+			+ r * (((as241_a7 * r2 + as241_a5) * r2 + as241_a3) * r2 + as241_a1)
+		den = (((as241_b6 * r2 + as241_b4) * r2 + as241_b2) * r2 + 1.0)
+			+ r * (((as241_b7 * r2 + as241_b5) * r2 + as241_b3) * r2 + as241_b1)
+		q * num / den
+	} else {
+		r = (0.0 - ln_pos(p)).sqrt()
+		if r <= 5.0 {
+			s = r - 1.6
+			s2 = s * s
+			num = (((as241_c6 * s2 + as241_c4) * s2 + as241_c2) * s2 + as241_c0)
+				+ s * (((as241_c7 * s2 + as241_c5) * s2 + as241_c3) * s2 + as241_c1)
+			den = (((as241_d6 * s2 + as241_d4) * s2 + as241_d2) * s2 + 1.0)
+				+ s * (((as241_d7 * s2 + as241_d5) * s2 + as241_d3) * s2 + as241_d1)
+			0.0 - num / den
+		} else {
+			s = r - 5.0
+			s2 = s * s
+			num = (((as241_e6 * s2 + as241_e4) * s2 + as241_e2) * s2 + as241_e0)
+				+ s * (((as241_e7 * s2 + as241_e5) * s2 + as241_e3) * s2 + as241_e1)
+			den = (((as241_f6 * s2 + as241_f4) * s2 + as241_f2) * s2 + 1.0)
+				+ s * (((as241_f7 * s2 + as241_f5) * s2 + as241_f3) * s2 + as241_f1)
+			0.0 - num / den
+		}
 	}
-	e = Math.norm_cdf(x0) - p
-	w = e * sqrt_2pi * Math.exp(0.5 * x0 * x0)
-	x0 - w / (1.0 + 0.5 * x0 * w)
 }
 
 # Special-function internals ---------------------------------------------------
-
-lanczos_coefs : List(F64)
-lanczos_coefs = [
-	676.5203681218851,
-	-1259.1392167224028,
-	771.32342877765313,
-	-176.61502916214059,
-	12.507343278686905,
-	-0.13857109526572012,
-	9.9843695780195716e-6,
-	1.5056327351493116e-7,
-]
 
 # Modified Lentz continued fraction for the incomplete beta function.
 beta_cf_impl : F64, F64, F64 -> F64
@@ -767,6 +806,64 @@ expect {
 		and Math.norm_inv_cdf(-0.5) == Err(DomainError)
 		and Math.norm_inv_cdf(1.5) == Err(DomainError)
 		and Math.norm_inv_cdf(F64.nan) == Err(DomainError)
+}
+
+## norm_inv_cdf matches reference values across all three AS 241 regions and is strictly monotonic.
+expect {
+	two_pow_neg53 = F64.from_bits(0x3ca0_0000_0000_0000)
+	spot_ok = [
+		(0.25, -0.6744897501960817),
+		(0.075, -1.439531470938456),
+		(0.07499, -1.4396021182393162),
+		(0.025, -1.9599639845400543),
+		(1e-6, -4.753424308822899),
+		(1e-10, -6.361340902404057),
+		(1.38e-11, -6.658838502850766),
+		(1e-12, -7.034483825301132),
+		(1e-100, -21.273453560965326),
+		(1e-300, -37.0470962993612),
+	].all(|(u, want)| rel_err(Math.norm_inv_cdf(u) ?? F64.nan, want) < 1e-15)
+
+	tail_rel_ok = [two_pow_neg53, 1e-12, 1.38e-11, 1.4e-11, 1e-10, 1e-6, 0.025, 0.07499, 0.075, 0.25].all(
+		|u| {
+			z = Math.norm_inv_cdf(u) ?? F64.nan
+			abs_f64(Math.norm_cdf(z) - u) <= 1e-11 * u
+		},
+	)
+
+	grid = [
+		1e-300,
+		1e-100,
+		two_pow_neg53,
+		1e-12,
+		1.38e-11,
+		1.4e-11,
+		1e-10,
+		1e-6,
+		0.01,
+		0.025,
+		0.07499,
+		0.075,
+		0.07501,
+		0.25,
+		0.5,
+		0.75,
+		0.92499,
+		0.925,
+		0.975,
+		1.0 - two_pow_neg53,
+	]
+	var $mono_ok = True
+	var $prev = -(F64.infinity)
+	for u in grid {
+		z = Math.norm_inv_cdf(u) ?? F64.nan
+		if !(z > $prev) {
+			$mono_ok = False
+		}
+		$prev = z
+	}
+
+	spot_ok and tail_rel_ok and $mono_ok
 }
 
 ## lgamma matches factorial values, Gamma(1/2) = sqrt(pi), and recurrence below 0.5.
