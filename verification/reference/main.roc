@@ -136,6 +136,34 @@ check_contract = |api, input, expected| {
 check : Answers.Case -> Try({}, _)
 check = |row| match row {
 	Contract({ api, input, expected }) => check_contract(api, input, expected)
+	PcgStream({ seed, stream, skip, value }) => {
+		var $state = Random.init({ seed, stream, algorithm: Pcg })
+		for _ in 0.U64..<skip {
+			$state = Random.u32($state).state
+		}
+		got = Random.u64($state).value
+		if got == value {
+			Ok({})
+		} else {
+			Err(StreamMismatch(got, value))
+		}
+	}
+	Custom({ knots, log_scale, exponential, bounded, u, x }) => {
+		cfg : Distributions.QuantilesConfig
+		cfg = {
+			knots,
+			log_scale,
+			tails: if (exponential) Exponential else Linear,
+			bounds: if (bounded) Between({ lo: 1.0, hi: 2.0 }) else Unbounded,
+		}
+		q = Distributions.quantiles_quantile(cfg)?
+		gen = Distributions.quantiles(fixed, cfg)?
+		f = Distributions.quantiles_cdf(cfg)?
+		tol = if (log_scale) 2e-12 * x else 2e-12
+		close("custom quantile", q(u), x, tol)?
+		close("custom sampler", gen(u).value, x, tol)?
+		close("custom CDF", f(x), u, 2e-12)
+	}
 	PcgBound({ seed, bits, hi, value, steps }) => {
 		initial = Pcg.seed(seed)
 		(got, state) = if bits == 32 and hi <= 0xffff_ffff {
@@ -225,6 +253,18 @@ check_group = |select| {
 	)
 }
 
+expect check_group(
+	|row| match row {
+		PcgStream(_) => True
+		_ => False
+	},
+)
+expect check_group(
+	|row| match row {
+		Custom(_) => True
+		_ => False
+	},
+)
 expect check_group(
 	|row| match row {
 		Normal(_) => True

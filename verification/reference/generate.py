@@ -1,13 +1,87 @@
 """Refresh the checked-in, local-only numerical oracle. Normal runs use Roc alone."""
 import argparse
 import json
+import math
 from pathlib import Path
+import random
 import tempfile
 
 
 def rows(name, fields, values):
     for row in values:
         yield json.dumps({name: dict(zip(fields, row, strict=True))}, allow_nan=False)
+
+
+def custom_quantiles(seed, index, size):
+    """Invert the knot graph by swapping axes. Work in log units when requested."""
+    import numpy as np
+
+    rng = random.Random(f"custom-{seed}-{index}")
+    for i in range(size):
+        log_scale, exponential, bounded = (bool(i & bit) for bit in (1, 2, 4))
+        n = rng.randrange(4, 11)
+        ps = [(j + rng.uniform(.65, .75)) / (n + .4) for j in range(n)]
+        vs = [.9] + [.9 + 1.2 * (j + rng.uniform(-.2, .2)) / (n-1) for j in range(1, n-1)] + [2.1]
+        transform = math.log if log_scale else float
+        ys = list(map(transform, vs))
+        # All bounds lie inside the knot graph. The unbounded cases exercise
+        # extrapolation, including both extreme open-grid draws and exact knots.
+        u = [2.**-53, 1 - 2.**-53, rng.choice(ps), rng.random()][(i // 8) % 4]
+        p = u
+        if bounded:
+            lo, hi = np.interp([transform(1.), transform(2.)], ys, ps)
+            p = lo + (hi - lo) * u
+        if p < ps[0]:
+            dp = ps[0] * math.log(p / ps[0]) if exponential else p - ps[0]
+            y = ys[0] + dp * (ys[1] - ys[0]) / (ps[1] - ps[0])
+        elif p > ps[-1]:
+            dp = (1 - ps[-1]) * math.log((1 - ps[-1]) / (1 - p)) if exponential else p - ps[-1]
+            y = ys[-1] + dp * (ys[-1] - ys[-2]) / (ps[-1] - ps[-2])
+        else:
+            y = np.interp(p, ps, ys)
+        x = math.exp(y) if log_scale else float(y)
+        knots = [dict(p=p, value=v) for p, v in zip(ps, vs, strict=True)]
+        yield {"Custom": dict(knots=knots, log_scale=log_scale, exponential=exponential,
+                              bounded=bounded, u=u, x=x)}
+
+
+def nb2_crossing(mean, dispersion, u, n):
+    """Check a candidate with an absolute PMF, independent of SciPy's beta CDF."""
+    import mpmath
+    import numpy as np
+
+    mp = mpmath.mp.clone()
+    mp.dps = 80
+    r = 1 / mp.mpf(dispersion)
+    z = mean / (mean + r)
+    mass = float(mp.exp(mp.loggamma(n + r) - mp.loggamma(r) - mp.loggamma(n + 1)
+                        + r * mp.log1p(-z) + n * mp.log(z)))
+    # Sum the smaller tail strictly beyond n. Ratios decrease outwards.
+    # The geometric bound after 12 standard deviations covers omitted terms.
+    step = 1 if u > .5 else -1
+    sigma = math.sqrt(mean * (1 + mean * dispersion))
+    k = np.arange(n, mean + step * 12 * sigma, step)
+    ratios = ((k + float(r)) * float(z) / (k + 1) if step > 0
+              else k / ((k - 1 + float(r)) * float(z)))
+    terms = np.cumprod(ratios)
+    tail = mass * math.fsum(terms)
+    target = min(u, 1-u)
+    # Guard against accumulated rounding in the binary64 sum and products.
+    # Refuse to cache an ambiguous result.
+    guard = 1e-9 * target + mass * terms[-1] / (1 - ratios[-1])
+    if tail + guard < target < tail + mass - guard:
+        return n
+    if tail - guard > target:
+        candidate = n + step
+        low, high = tail - mass * ratios[0], tail
+    else:
+        candidate = n - step
+        low = tail + mass
+        high = low + mass * (n / ((n - 1 + float(r)) * float(z)) if step > 0
+                             else (n + float(r)) * float(z) / (n + 1))
+    if not low + guard < target < high - guard:
+        raise ValueError(f"Unresolved NB2 crossing: {mean=} {dispersion=} {u=} {n=}")
+    return candidate
 
 
 def generate():
@@ -114,10 +188,34 @@ def generate():
             yield from rows("PertTail", ("lo", "mode", "hi", "lambda", "cut", "u", "x", "p"),
                             [(lo, mode, hi, lam, cut, p, x, p)])
 
-    from controls import contract, VALIDATION
+    from controls import contract, pcg_stream, VALIDATION
     for api in VALIDATION:
         for value in (float("nan"), float("inf"), -1., -0., 1.):
             yield json.dumps(contract(api, value), allow_nan=False)
+
+    for stream in (0, 2**30, 2**31, 2**63 - 1, 2**64 - 1):
+        yield json.dumps(pcg_stream(42, stream, 0))
+    for case in list(custom_quantiles(161, 0, 32))[::3]:
+        yield json.dumps(case, allow_nan=False)
+
+    # The last two crossings disagreed with SciPy at shape two billion.
+    dispersion = 5e-10
+    for mean, u in [(1e9, u_min), (1e9, .1), (1e9, .9), (1e9, 1 - u_min),
+                    (754501377.9823375, .032209961478658504),
+                    (569207422.44082, .6670841164266041)]:
+        r = 1 / mp.mpf(dispersion)
+        z = mean / (mean + r)
+        lo, hi = 0, int(2 * mean)
+        while hi - lo > 1:
+            k = (lo + hi) // 2
+            above = (special.betaincc(k + 1, float(r), float(z)) > u if u < .5
+                     else special.betainc(k + 1, float(r), float(z)) < 1 - u)
+            if above:
+                hi = k
+            else:
+                lo = k
+        n = nb2_crossing(mean, dispersion, u, hi)
+        yield from rows("NegBinQ", ("mean", "dispersion", "u", "n"), [(mean, dispersion, u, n)])
 
 
 if __name__ == "__main__":

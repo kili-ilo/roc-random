@@ -11,7 +11,7 @@ import tempfile
 import time
 
 import controls
-from generate import rows
+from generate import custom_quantiles, nb2_crossing, rows
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / ".roc-random-tmp" / "reference"
@@ -20,7 +20,10 @@ WORK = ROOT / ".roc-random-tmp" / "reference"
 CACHE = WORK / "v1"
 SHARD = 16384
 FAMILIES = ("normal", "truncated", "pert", "endpoint", "beta", "skew", "poisson", "binomial", "nb2",
-            "contracts", "pcg", "validation", "pert_tail")
+            "contracts", "pcg", "validation", "pert_tail", "pcg_stream", "custom")
+# A single large table can contain nearly a million entries. Keep these in
+# separately selectable small batches, outside the default million-row runs.
+LARGE = "nb2_limit"
 
 
 def beta_cdf(a, b, x):
@@ -68,6 +71,21 @@ def count_quantiles(family, rng, u):
             b = np.maximum(1, trials - k)
             return (k >= trials) | np.where(u < .5, sp.betaincc(k + 1, b, p) > u,
                                             sp.betainc(k + 1, b, p) < 1 - u)
+    elif family == LARGE:
+        mean = 10 ** rng.uniform(5, 9, size)
+        dispersion = 10 ** rng.uniform(-14, -9, size)
+        dispersion[::4] = 5e-10
+        dispersion[1::4] = np.nextafter(1e-9, 0.)
+        dispersion[2::4] = 1e-9
+        r = 1 / dispersion
+        # Form the smaller probability directly. 1 - 1/(1 + mean*d)
+        # can lose several significant digits when d is small.
+        z = mean * dispersion / (1 + mean * dispersion)
+        tag, fields, params = "NegBinQ", ("mean", "dispersion"), (mean, dispersion)
+
+        def above(k):
+            return np.where(u < .5, sp.betaincc(k + 1, r, z) > u,
+                            sp.betainc(k + 1, r, z) < 1 - u)
     else:
         mean = 10 ** rng.uniform(-1, 2, size)
         dispersion = 10 ** rng.uniform(-2, .3, size)
@@ -79,7 +97,7 @@ def count_quantiles(family, rng, u):
                             sp.betaincc(r, k + 1, p) < 1 - u)
 
     lo = np.full(size, -1, dtype=np.int64)
-    hi = np.full(size, 65536, dtype=np.int64)
+    hi = np.full(size, 2**31 if family == LARGE else 65536, dtype=np.int64)
     if not above(hi).all():
         raise ValueError("reference search needs a larger upper bound")
     while (hi - lo > 1).any():
@@ -89,17 +107,32 @@ def count_quantiles(family, rng, u):
         active = hi - lo > 1
         hi = np.where(active & high, k, hi)
         lo = np.where(active & ~high, k, lo)
+    if family == LARGE:
+        # SciPy can err by a few parts in 10^7 at billion-scale shapes.
+        # Check both neighbors before accepting a discrete crossing.
+        target = np.minimum(u, 1-u)
+        near = np.zeros(size, dtype=bool)
+        for k in (lo, hi):
+            tail = np.where(u < .5, sp.betaincc(k + 1, r, z), sp.betainc(k + 1, r, z))
+            if not np.isfinite(tail).all():
+                raise ValueError("nonfinite NB2 tail")
+            near |= np.abs(tail - target) < 2e-6 * target
+        for i in np.flatnonzero(near):
+            hi[i] = nb2_crossing(float(mean[i]), float(dispersion[i]), float(u[i]), int(hi[i]))
     return tag, fields + ("u", "n"), (*params, u, hi)
 
 
 def generate_shard(family, seed, index, size):
-    if family in ("contracts", "pcg", "validation"):
+    if family in ("contracts", "pcg", "validation", "pcg_stream"):
         return controls.encode(controls.generated(family, seed, index, size))
+    if family == "custom":
+        return controls.encode(custom_quantiles(seed, index, size))
 
     import numpy as np
     from scipy import special as sp
 
-    rng = np.random.default_rng([seed, FAMILIES.index(family), index])
+    family_id = 100 if family == LARGE else FAMILIES.index(family)
+    rng = np.random.default_rng([seed, family_id, index])
     # Mix ordinary probabilities and both tails, including the last open draw.
     u = rng.uniform(2.0**-53, 1, size)
     tails = 10 ** rng.uniform(-15.9, -2, size)
@@ -175,7 +208,7 @@ def load_shard(key, family, seed, index, size):
 def run_shard(binary, directory, seed, timeout, task):
     family, index, size = task
     # Keep earlier SciPy-only beta shards intact.
-    version = "-mp" if family in ("beta", "skew") else ""
+    version = "-mp" if family in ("beta", "skew", LARGE) else ""
     key = f"{family}{version}-{seed}-{index}-{size}"
     data, cached = load_shard(key, family, seed, index, size)
     source = data.splitlines()
@@ -217,7 +250,8 @@ def main():
     parser.add_argument("--cases", type=positive, default=10000, help="total across selected families")
     parser.add_argument("--jobs", type=positive, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--seed", type=positive, default=161)
-    parser.add_argument("--family", choices=FAMILIES, action="append", help="repeat to select several")
+    parser.add_argument("--family", choices=(*FAMILIES, LARGE), action="append",
+                        help="repeat to select several. nb2_limit is opt-in due to table size")
     parser.add_argument("--binary", type=Path, help="reuse a previously built worker")
     parser.add_argument("--timeout", type=positive, default=120, help="seconds per worker batch")
     parser.add_argument("--mutate", action="store_true", help="also build and verify isolated package mutations")
@@ -236,7 +270,8 @@ def main():
     count, extra = divmod(args.cases, len(families))
     for i, family in enumerate(families):
         n = count + (i < extra)
-        tasks.extend((family, j // SHARD, min(SHARD, n - j)) for j in range(0, n, SHARD))
+        batch = 64 if family == LARGE else SHARD
+        tasks.extend((family, j // batch, min(batch, n - j)) for j in range(0, n, batch))
     print(f"Seed {args.seed}, {len(tasks)} shards, up to {args.jobs} workers. Reports in {directory}", flush=True)
     checked, failed = Counter(), Counter()
     reused = 0

@@ -5,6 +5,8 @@ Answers :: [].{
 	Case : [
 		Contract({ api : Str, input : Str, expected : Str }),
 		PcgBound({ seed : U32, bits : U8, hi : U64, value : U64, steps : U32 }),
+		PcgStream({ seed : U64, stream : U64, skip : U64, value : U64 }),
+		Custom({ knots : List({ p : F64, value : F64 }), log_scale : Bool, exponential : Bool, bounded : Bool, u : F64, x : F64 }),
 		Normal({ u : F64, upper : F64, lower : F64, mixed : F64, log_upper : F64 }),
 		Truncated({ u : F64, triangle : F64, exponential : F64 }),
 		Pert({ mode : F64, lambda : F64, u : F64, x : F64 }),

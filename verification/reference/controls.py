@@ -62,18 +62,38 @@ def contract(api, x):
     return {"Contract": {"api": api, "input": str(x), "expected": expected(api, x)}}
 
 
-def pcg(seed, bits, hi):
+def pcg_words(seed, inc):
     """Model PCG RXS-M-XS with unbounded integer arithmetic and explicit masks."""
-    mask, inc, mul = 2**32 - 1, 2891336453, 747796405
+    mask, mul = 2**32 - 1, 747796405
     state = ((seed + inc) * mul + inc) & mask
+    while True:
+        mixed = ((state ^ (state >> (4 + (state >> 28)))) * 277803737) & mask
+        yield mixed ^ (mixed >> 22)
+        state = (state * mul + inc) & mask
+
+
+def pcg_stream(seed, stream, skip):
+    group, slot = divmod(stream, 2**31)
+    mixed = ((group ^ (group >> 30)) * 0xbf58476d1ce4e5b9) % 2**64
+    mixed = ((mixed ^ (mixed >> 27)) * 0x94d049bb133111eb) % 2**64
+    mixed ^= mixed >> 31
+    offset = (slot ^ mixed) % 2**31
+    phase = group if group < 2**32 else mixed >> 32
+    words = pcg_words(seed ^ phase ^ (offset * 0x9e3779b9), (2891336453 + 2 * offset) % 2**32)
+    for _ in range(skip):
+        next(words)
+    value = (next(words) << 32) | next(words)
+    return {"PcgStream": dict(seed=seed, stream=stream, skip=skip, value=value)}
+
+
+def pcg(seed, bits, hi):
+    words = pcg_words(seed, 2891336453)
     steps = 0
     width = hi + 1
     while True:
         word = 0
         for _ in range(bits // 32):
-            mixed = ((state ^ (state >> (4 + (state >> 28)))) * 277803737) & mask
-            word = (word << 32) | (mixed ^ (mixed >> 22))
-            state = (state * mul + inc) & mask
+            word = (word << 32) | next(words)
             steps += 1
         if word >= (1 << bits) % width:
             return {"PcgBound": dict(seed=seed, bits=bits, hi=hi, value=word % width, steps=steps)}
@@ -93,6 +113,11 @@ def generated(family, seed, index, size):
             else:
                 x = rng.choice((-1., 0., 1.)) + rng.choice((-1., 1.)) * 10 ** rng.uniform(-14, 1)
             yield contract(api, x)
+        elif family == "pcg_stream":
+            # Alternate the primary worker domain, high groups and single-bit IDs.
+            stream = (rng.getrandbits(31), rng.getrandbits(63), rng.getrandbits(64),
+                      1 << ((i // 4) % 64))[i % 4]
+            yield pcg_stream(rng.getrandbits(64), stream, rng.randrange(32))
         else:
             bits = 32 if i % 2 == 0 else 64
             # Half the draws use widths that reject almost half the raw words.
@@ -127,22 +152,32 @@ def preflight(binary, timeout):
     # Wrong value, wrong error tag, unexpected success and unexpected rejection.
     # A passing control after the bad rows checks continued processing.
     good = contract("exponential", 1.)
+    repeated = pcg_stream(42, 0, 0)
+    repeated["PcgStream"]["stream"] = 2**30
+    knots = [dict(p=.25, value=1.), dict(p=.75, value=2.)]
     cases = [good, {"IncBeta": dict(a=2., b=2., x=.5, p=.25)},
              {"Contract": dict(api="poisson_above_zero", input="0", expected="InvalidParams")},
              {"Contract": dict(api="normal", input="1", expected="InvalidParams")},
-             {"Contract": dict(api="geometric", input="0", expected="Ok")}, good,
+             {"Contract": dict(api="geometric", input="0", expected="Ok")},
+             repeated,
+             {"Custom": dict(knots=knots, log_scale=True, exponential=False,
+                             bounded=False, u=.5, x=1.5)},  # arithmetic instead of geometric mean
+             {"NegBinQ": dict(mean=754501377.9823375, dispersion=5e-10,
+                              u=.032209961478658504, n=754441766)},  # original SciPy crossing
+             good,
              contract("poisson", float(2**64)), contract("poisson_above_zero", 0.),
              contract("normal_above", 8.), contract("ln", math.nan), contract("bernoulli", 0.),
              contract("geometric", 1.), contract("exponential", -math.inf)]
     bad = execute(binary, encode(cases), len(cases), timeout)
     if [(n, detail.split("(")[0]) for n, detail in bad] != [
-            (2, "Mismatch"), (3, "WrongOutcome"), (4, "WrongOutcome"), (5, "WrongOutcome")]:
+            (2, "Mismatch"), (3, "WrongOutcome"), (4, "WrongOutcome"), (5, "WrongOutcome"),
+            (6, "StreamMismatch"), (7, "Mismatch"), (8, "CountMismatch")]:
         raise RuntimeError(f"intentional failures not detected correctly: {bad}")
     for data, reason in [(b"", b"EmptyInput"), (encode([good]) + b"bad\n", b"InvalidRow(2,")]:
         p = subprocess.run([binary, "--stdin"], input=data, capture_output=True, timeout=timeout)
         if p.returncode != 1 or reason not in p.stderr or b"DONE " in p.stdout:
             raise RuntimeError(f"expected {reason!r} for invalid input, got {p!r}")
-    print("Preflight detected four intentional mismatches and rejected empty and malformed input.",
+    print("Preflight detected seven intentional mismatches and rejected empty and malformed input.",
           flush=True)
 
 

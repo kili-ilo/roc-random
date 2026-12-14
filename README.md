@@ -89,6 +89,8 @@ budget_hours = percentile(0.9)
 
 For repeated draws, pass `Random.unit_open_f64` or your own uniform generator to `Distributions.pert`. See [distributions.roc](examples/distributions.roc) for a working example.
 
+For negative binomial counts, the variance is `mean + dispersion * mean²`. Only zero dispersion selects Poisson. At a mean of one billion, even a dispersion of `5e-10` increases the variance by 50%. Count tables return `Err(SupportTooWide)` if they need more than 1,048,576 entries.
+
 ## Algorithms and streams
 
 `Random.init({ seed: 42 })` uses Xoshiro on stream `0`. Set `algorithm` to switch generators. Set `stream` to give each worker a reproducible starting point.
@@ -102,9 +104,11 @@ worker_b = Random.init({ seed: 42, algorithm: Philox, stream: 1 })
 | --- | --- | --- |
 | `Xoshiro` (default) | General use, 64-bit draws | IDs give distinct starting states at a fixed seed. Use successive `next_stream()` jumps for a fixed spacing of 2^128 steps. |
 | `Philox` | Parallel work or random access | Each ID selects a block of 2^194 words. `worker_a.next_stream()` above starts at `worker_b`, so assign each ID only once. |
-| `Pcg` | Replay a 32-bit PCG sequence | Uses the low 32 seed bits. IDs below 2^31 select distinct variants, which can still produce correlated draws. |
+| `Pcg` | Replay a 32-bit PCG sequence | Uses the low 32 seed bits. IDs below 2^31 select distinct variants and starting positions. Draws can still be correlated. |
 
 For a fixed algorithm, stream `0` matches its `Random.Advanced` seed constructor. These generators are unsuitable for cryptographic keys, tokens or secrets.
+
+**Replaying older runs.** Pin the package version along with the seed, algorithm and stream. This revision can change nonzero PCG streams and some beta, PERT and negative binomial samples. Choosing a single zero-weight item now consumes one `u64` draw. Explicit `Pcg.seed_variant` sequences are unchanged.
 
 ### Direct access with `Random.Advanced`
 
@@ -137,6 +141,7 @@ Run any file with `roc examples/<name>.roc`. The examples use the local package 
 | Run the package tests | `roc test package/main.roc` |
 | Replay cached SciPy and mpmath answers without Python | `roc test verification/reference/main.roc` |
 | Run a [parallel reference campaign](verification/README.md#parallel-reference-campaigns) | `python3 verification/reference/fuzz.py --cases 1000000` |
+| Check [gamma, beta and PERT samples](verification/sampling/README.md) against SciPy | `python3 verification/sampling/check.py` |
 | Preview the API reference | `roc docs package/main.roc --serve` |
 
 See the [verification guide](verification/README.md) for CI checks, [correctness and performance oracles](verification/oracles/README.md) and [external generator comparisons](verification/xoshiro/README.md).
