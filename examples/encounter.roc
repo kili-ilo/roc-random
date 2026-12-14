@@ -1,6 +1,6 @@
 app [main!] {
-	rand: "https://github.com/kili-ilo/roc-random/releases/download/0.9.3/HoULZB8QzktiNPYSe9myzy9JQzm1nMbjDPVWoA63QpVf.tar.zst",
-	roc: "0.1.0-RC1",
+	rand: "../package/main.roc",
+	roc: "0.1.0",
 }
 
 import rand.Random
@@ -12,7 +12,7 @@ Encounter : {
 	y : I32,
 }
 
-encounter_from_seed : U32 -> Encounter
+encounter_from_seed : U64 -> Encounter
 encounter_from_seed = |seed_num| {
 	encounter_generator : Random.Generator(Encounter)
 	encounter_generator = {
@@ -22,7 +22,7 @@ encounter_from_seed = |seed_num| {
 		y: Random.bounded_i32(-10, 10),
 	}.Random
 
-	Random.step(Random.seed(seed_num), encounter_generator).value
+	Random.step(Random.init({ seed: seed_num }), encounter_generator).value
 }
 
 main! = |_args| {
@@ -34,5 +34,5 @@ main! = |_args| {
 
 expect {
 	encounter = encounter_from_seed(99)
-	encounter == { enemies: 2, treasure: 151, x: -4, y: -4 }
+	encounter == { enemies: 1, treasure: 205, x: 0, y: -10 }
 }

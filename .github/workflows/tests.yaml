@@ -25,3 +25,45 @@ jobs:
       - run: roc version
 
       - run: ./ci/all_tests.sh
+
+  correctness:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read pinned Roc version
+        id: roc
+        run: ./ci/pinned_roc_version.sh >> "$GITHUB_OUTPUT"
+
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
+        with:
+          version: ${{ steps.roc.outputs.version }}
+          nightly-tag: ${{ steps.roc.outputs.nightly_tag }}
+
+      - name: Test optimized package
+        run: roc test package/main.roc --opt=speed --no-cache
+
+      - name: Check regression sensitivity
+        run: python3 verification/mutations.py
+
+      - name: Test oracle modules
+        run: |
+          roc fmt --check verification/oracles
+          roc test verification/oracles/main.roc
+
+      - name: Run proofs, models and bounded fuzz checks
+        run: python3 verification/run_oracles.py
+
+      - name: Save failing inputs and reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: oracle-reports
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: |
+            .roc-random-tmp/oracles/run-*/*/original-input.bin
+            .roc-random-tmp/oracles/run-*/*/report.json
+            .roc-random-tmp/oracles/run-*/*/run.log
+            .roc-random-tmp/oracles/run-*/*/summary.md

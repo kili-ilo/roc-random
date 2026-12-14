@@ -1,1521 +1,1387 @@
-## PCG algorithms, constants, and wrappers
-##
-## For more information about PCG see [www.pcg-random.org](https://www.pcg-random.org)
-##
-## PCG is a family of simple fast space-efficient statistically good algorithms for random number generation.
-##
+import Core
+import Distributions
+import Math
+import Pcg
+import Philox
+import Xoshiro
 
-Random := [].{
+## Generate repeatable values from a seed. Use `step` for the first draw and
+## `next` to continue from the resulting state.
+##
+## ```roc
+## import rand.Random
+##
+## die = Random.bounded_u8(1, 6)
+## first = Random.step(Random.init({ seed: 1234 }), die)
+## second = Random.next(first, die)
+## expect [first.value, second.value] == [5, 3]
+## ```
+##
+## `init` defaults to xoshiro256++ on stream 0. See [Config](#Random.Config)
+## to choose a generator or split work across streams.
+##
+## Examples below assume `import rand.Random`. A trailing `?` propagates
+## a constructor error to the enclosing function.
+##
+## Do not use these generators for cryptographic keys, tokens or secrets.
+Random :: [].{
 
-	# This implementation is based on this paper [PCG: A Family of Simple Fast Space-Efficient Statistically Good Algorithms for Random Number Generation](https://www.pcg-random.org/pdf/hmc-cs-2014-0905.pdf)
-	# and this C++ header: [pcg_variants.h](https://github.com/imneme/pcg-c/blob/master/include/pcg_variants.h).
-	#
-	# Original Roc implementation by [JanCVanB](https://github.com/JanCVanB), January 2022
-	#
-	# Abbreviations:
-	# - PCG = Permuted Congruential Generator
-	# - RXS = Random XorShift (see section 5.5.1 on page 36 in the paper)
-	# - M = Multiplication (see section 6.3.4 on page 45 in the paper)
-	# - XS = XorShift (see section 5.5 on page 34 in the paper)
-
-	## A generator that produces pseudorandom `value`s using the PCG algorithm.
+	## Use a specific generator for operations such as jumping or seeking.
+	## Import the module directly to keep its name short.
 	##
+	## ```roc
+	## import rand.Random.Advanced.Philox
+	##
+	## state = Philox.seed(42).seek(1000)
+	## word = Philox.step(state, Philox.u64).value
 	## ```
-	## rgb_generator : Generator({ red: U8, green: U8, blue: U8 })
-	## rgb_generator =
-	##     {
-	##         red: Random.u8,
-	##         green: Random.u8,
-	##         blue: Random.u8,
-	##     }.Random
+	##
+	## [Distributions](#Random.Advanced.Distributions) accepts a uniform source
+	## of your choice. [Math](#Random.Advanced.Math) evaluates probabilities
+	## without consuming random draws.
+	Advanced :: [].{
+
+		## Use xoshiro256++ for 64-bit draws. Call `jump` to space workers
+		## 2^128 steps apart or `long_jump` to space groups 2^192 steps apart.
+		##
+		## ```roc
+		## import rand.Random.Advanced.Xoshiro
+		##
+		## worker = Xoshiro.seed(42).jump()
+		## word = Xoshiro.step(worker, Xoshiro.u64).value
+		## ```
+		Xoshiro : Xoshiro
+
+		## Use PCG RXS-M-XS 32/32 to replay a 32-bit sequence. Count positions
+		## in 32-bit steps. A single `u64` draw consumes two steps.
+		##
+		## ```roc
+		## import rand.Random.Advanced.Pcg
+		##
+		## first = Pcg.step(Pcg.seed(42), Pcg.u32)
+		## replay = Pcg.step(first.state.rewind(1), Pcg.u32)
+		## expect replay == first
+		## ```
+		Pcg : Pcg
+
+		## Use Philox-4x64-10 for numbered streams or constant-time access
+		## to a position in a stream.
+		##
+		## ```roc
+		## import rand.Random.Advanced.Philox
+		##
+		## worker = Philox.seed_stream(42, 3)
+		## position = worker.seek(500)
+		## ```
+		Philox : Philox
+
+		## Pass `Random.unit_open_f64` or a custom uniform source to a sampler.
+		## The source must return values in `[2^-53, 1 - 2^-53]` and the next state.
+		##
+		## ```roc
+		## import rand.Random
+		## import rand.Random.Advanced.Distributions
+		##
+		## hours = Distributions.pert(
+		##     Random.unit_open_f64,
+		##     { lo: 2.0, mode: 4.0, hi: 12.0 },
+		## )?
+		## sample = Random.step(Random.init({ seed: 42 }), hours)
+		## ```
+		##
+		## Call a `*_cdf` function to find the probability at or below a value.
+		## Use `*_quantile` for the reverse calculation. Both return functions
+		## you can reuse without a random source.
+		Distributions : Distributions
+
+		## Evaluate elementary and probability functions in binary64 arithmetic.
+		## These functions use the same Roc implementations as the samplers.
+		##
+		## ```roc
+		## import rand.Random.Advanced.Math
+		##
+		## cutoff = Math.norm_inv_cdf(0.975)?
+		## coverage = Math.phi_diff(0.0 - cutoff, cutoff)
+		## ```
+		Math : Math
+	}
+
+	## Describe a draw. Combine fields with Roc's record-builder syntax,
+	## then run the resulting generator with `Random.step`.
+	##
+	## ```roc
+	## rgb = { red: Random.u8, green: Random.u8, blue: Random.u8 }.Random
+	## color = Random.step(Random.init({ seed: 42 }), rgb).value
 	## ```
 	Generator(value) : State -> Generation(value)
 
-	## A pseudorandom value, paired with its `Generator`'s output state.
-	##
-	## This is required to chain multiple calls together passing the updated state.
+	## A pseudorandom value paired with the updated `State`.
 	Generation(value) : { value : value, state : State }
 
-	## Internal state for Generators
-	State :: { s : U32, update_increment : U32 }.{
-		is_eq : _
-
-		## Manually step the random state forward by n steps. The sequence has a
-		## period of 2 to the 32 steps, and will wrap around to the beginning
-		## after that.
-		fast_forward : State, U32 -> State
-		fast_forward = |state, var $delta| {
-			var $acc_mult = 1.U32
-			var $acc_plus = 0.U32
-			var $cur_mult = default_u32_update_multiplier
-			var $cur_plus = state.update_increment
-
-			while $delta > 0 {
-				if $delta % 2 == 1 {
-					$acc_mult = mul_wrap_u32($acc_mult, $cur_mult)
-					$acc_plus =
-						mul_wrap_u32($acc_plus, $cur_mult)
-							|> add_wrap_u32($cur_plus)
-				}
-				$cur_plus =
-					add_wrap_u32($cur_mult, 1)
-						|> mul_wrap_u32($cur_plus)
-				$cur_mult = mul_wrap_u32($cur_mult, $cur_mult)
-				$delta = $delta // 2
-			}
-
-			next_s =
-				mul_wrap_u32(state.s, $acc_mult)
-					|> add_wrap_u32($acc_plus)
-
-			{ ..state, s: next_s }
-		}
-
-		## Manually step the random state backward by n steps. Will wrap around to
-		## the end of the sequence when stepping backward from the "0th" state.
-		rewind : State, U32 -> State
-		rewind = |state, delta| state.fast_forward(negate_wrap_u32(delta))
-	}
-
-	## Construct an initial "seed" `State` for `Generator`s
-	seed : U32 -> State
-	seed = |initial_seed| {
-		default_sequence_id = U32.shr_zf_wrap(default_u32_update_increment, 1)
-		seed_variant(initial_seed, default_sequence_id)
-	}
-
-	## Construct a specific "variant" of a "seed" `State` for more advanced use.
+	## Choose the algorithm for `Random.init`.
 	##
-	## Takes a starting seed and a sequence ID (which corresponds to its
-	## internal `update_increment`). Any `State`s with different sequence ID's will
-	## share no consecutive number pairs with each other, even if they are
-	## initialized with the same seed.
+	## - `Xoshiro` (default) produces 64-bit words with a period of 2^256 - 1.
+	## - `Pcg` produces 32-bit words with a period of 2^32 per variant.
+	## - `Philox` produces four 64-bit words per counter value.
+	Algorithm := [
+		Xoshiro,
+		Pcg,
+		Philox,
+	]
+
+	## Only `seed` is required. The defaults are `algorithm: Xoshiro` and
+	## `stream: 0`. At a fixed seed, each algorithm handles stream IDs differently.
 	##
-	## Any value given for the sequence ID between 0 and 2**31 will be unique.
-	## Above that, the sequence ID wraps around to the bottom, so there are about
-	## two billion unique choices for sequence ID
-	seed_variant : U32, U32 -> State
-	seed_variant = |initial_seed, sequence_id| {
-		# ensure `update_increment` is odd, shifting `sequence_id` and discarding
-		# its most significant bit in the process
-		update_increment = sequence_id.shl_wrap(1).bitwise_or(1)
-
-		var $seed = State.({ s: 0, update_increment })
-		$seed = $seed |> update
-		# Wrap on overflow like the rest of the PCG arithmetic; a plain `+` here
-		# panicked for large seeds (e.g. `U32.highest`). (#66)
-		$seed = { ..$seed, s: add_wrap_u32($seed.s, initial_seed) }
-		$seed |> update
-	}
-
-	## Generate a `Generation` from a state
-	step : State, Generator(value) -> Generation(value)
-	step = |state, generate_func| generate_func(state)
-
-	## Generate a new `Generation` from an old `Generation`'s state
-	next : Generation(_), Generator(value) -> Generation(value)
-	next = |x, g| g(x.state)
-
-	## Create a `Generator` that always returns the same thing.
-	static : value -> Generator(value)
-	static = |value|
-		|state| { value, state }
-
-	## Map over the value of a `Generator`.
-	map : Generator(a), (a -> b) -> Generator(b)
-	map = |generator, mapper|
-		|state| {
-			{ value, state: state2 } = generator(state)
-
-			{ value: mapper(value), state: state2 }
-		}
-
-	## Compose two `Generator`s into a single `Generator`.
-	##
-	## This is the applicative operation used by Roc's record-builder syntax:
-	##
-	## ```
-	## date_generator =
-	##     {
-	##         year: Random.bounded_i32(1, 2500),
-	##         month: Random.bounded_i32(1, 12),
-	##         day: Random.bounded_i32(1, 31),
-	##     }.Random
-	## ```
-	map2 : Generator(a), Generator(b), (a, b -> c) -> Generator(c)
-	map2 = |first_generator, second_generator, combiner|
-		|state| {
-			{ value: first, state: state2 } = first_generator(state)
-			{ value: second, state: state3 } = second_generator(state2)
-
-			{ value: combiner(first, second), state: state3 }
-		}
-
-	## Create a `Generator` by chaining one `Generator` with a function that
-	## returns a new `Generator`
+	## - Xoshiro assigns a distinct initial state to each ID. To fix the
+	##   distance between workers, use successive `next_stream()` jumps.
+	## - PCG uses the low 32 seed bits. IDs below 2^31 select distinct
+	##   variants and adjust the starting position to separate aligned
+	##   32-bit draws. Variants can still share output bits. IDs below
+	##   2^63 select distinct starting states. Higher IDs can collide.
+	## - Philox assigns a counter range to each ID. `next_stream()` moves
+	##   to the next numbered ID, so assign that ID only once.
 	##
 	## ```roc
-	## generate_random_amount_of_random_u8s =
-	##     Random.chain(Random.bounded_U64(1, 10), |count| Random.list(Random.u8, count))
+	## worker = Random.init({ seed: 42, algorithm: Philox, stream: 3 })
+	## ```
+	Config := {
+		seed : U64,
+		algorithm : Algorithm ?? Xoshiro,
+		stream : U64 ?? 0,
+	}
+
+	## Truncation bounds for continuous distributions.
+	Bounds : Distributions.Bounds
+
+	## Options for `Random.normal`.
+	NormalConfig : Distributions.NormalConfig
+
+	## Options for `Random.log_normal`.
+	LogNormalConfig : Distributions.LogNormalConfig
+
+	## Options for `Random.exponential`.
+	ExponentialConfig : Distributions.ExponentialConfig
+
+	## Options for `Random.triangular`.
+	TriangularConfig : Distributions.TriangularConfig
+
+	## Options for `Random.gamma`.
+	GammaConfig : Distributions.GammaConfig
+
+	## Options for `Random.beta`.
+	BetaConfig : Distributions.BetaConfig
+
+	## Options for `Random.poisson`.
+	PoissonConfig : Distributions.PoissonConfig
+
+	## Options for `Random.binomial`.
+	BinomialConfig : Distributions.BinomialConfig
+
+	## Opaque generator state produced by `Random.init`.
+	State :: [
+		Xoshiro(Xoshiro.State),
+		Pcg(Pcg.State),
+		Philox(Philox.State),
+	].{
+
+		## Compare two states with `==`. Equal states replay the same draws.
+		##
+		## ```roc
+		## first = Random.init({ seed: 42 })
+		## expect first == Random.init({ seed: 42, stream: 0 })
+		## ```
+		is_eq : _
+
+		## Use states as keys in a `Dict` or members of a `Set`.
+		##
+		## ```roc
+		## first = Random.init({ seed: 42 })
+		## seen = Set.from_list([first, Random.step(first, Random.u32).state])
+		## expect seen.len() == 2
+		## ```
+		to_hash : _
+
+		## Derive another stream from this state.
+		##
+		## For `Xoshiro`, jumps 2^128 steps ahead (`Random.Advanced.Xoshiro.State.jump`).
+		## For `Pcg`, derives a different state from the next two words.
+		## For `Philox`, resets to the start of stream `k + 1` modulo 2^64.
+		## This is the same coordinate used by `Random.init` with `stream: k + 1`.
+		##
+		## ```roc
+		## first = Random.init({ seed: 42 })
+		## second = first.next_stream()
+		## ```
+		next_stream : State -> State
+		next_stream = |State.(inner)|
+			match inner {
+				Xoshiro(x) => State.(Xoshiro(x.jump()))
+				Pcg(p) => {
+					{ value: v1, state: p1 } = Pcg.u32(p)
+					{ value: v2, state: _ } = Pcg.u32(p1)
+					candidate = Pcg.seed_variant(v1, v2)
+					next_pcg =
+						if candidate == p {
+							Pcg.seed_variant(v1.plus_wrap(1), v2.plus_wrap(1))
+						} else {
+							candidate
+						}
+					State.(Pcg(next_pcg))
+				}
+				Philox(ph) => State.(Philox(ph.next_stream()))
+			}
+	}
+
+	## Start a sequence from a seed. The default is Xoshiro on stream 0.
+	## Stream 0 matches the corresponding `Random.Advanced` seed constructor.
+	##
+	## ```roc
+	## state = Random.init({ seed: 42 })
+	## worker = Random.init({ seed: 42, algorithm: Philox, stream: 3 })
+	## ```
+	init : Config -> State
+	init = |{ seed, algorithm, stream }|
+		match algorithm {
+			Xoshiro =>
+				if stream == 0 {
+					State.(Xoshiro(Xoshiro.seed(seed)))
+				} else {
+					State.(Xoshiro(Xoshiro.seed(mix_seed_and_stream(seed, stream))))
+				}
+			Pcg => State.(Pcg(pcg_stream(seed.to_u32_wrap(), stream)))
+			Philox => State.(Philox(Philox.seed_stream(seed, stream)))
+		}
+
+	## Wrap a `Random.Advanced.Xoshiro.State` into a `Random.State`.
+	##
+	## ```roc
+	## state = Random.from_xoshiro(Random.Advanced.Xoshiro.seed(42).jump())
+	## ```
+	from_xoshiro : Xoshiro.State -> State
+	from_xoshiro = |state| State.(Xoshiro(state))
+
+	## Wrap a `Random.Advanced.Pcg.State` into a `Random.State`.
+	##
+	## ```roc
+	## state = Random.from_pcg(Random.Advanced.Pcg.seed(42).rewind(5))
+	## ```
+	from_pcg : Pcg.State -> State
+	from_pcg = |state| State.(Pcg(state))
+
+	## Wrap a `Random.Advanced.Philox.State` into a `Random.State`.
+	##
+	## ```roc
+	## state = Random.from_philox(Random.Advanced.Philox.seed(42).seek(1000))
+	## ```
+	from_philox : Philox.State -> State
+	from_philox = |state| State.(Philox(state))
+
+	## Draw a value and return it with the updated state. Reusing the
+	## original state repeats the draw.
+	##
+	## ```roc
+	## die = Random.bounded_u8(1, 6)
+	## { value: roll, state: after_roll } = Random.step(Random.init({ seed: 42 }), die)
+	## ```
+	step : State, Generator(value) -> Generation(value)
+	step = Core.step
+
+	## Use the state returned by the previous draw. The new generator
+	## can produce a different type of value.
+	##
+	## ```roc
+	## first = Random.step(Random.init({ seed: 42 }), Random.bool)
+	## second = Random.next(first, Random.bounded_u8(1, 6))
+	## ```
+	next : Generation(_), Generator(value) -> Generation(value)
+	next = Core.next
+
+	## Return the same value on every draw and leave the state unchanged.
+	##
+	## ```roc
+	## no_rain = Random.static(0.0)
+	## ```
+	static : value -> Generator(value)
+	static = Core.static
+
+	## Transform each draw without consuming any extra random values.
+	##
+	## ```roc
+	## percent = Random.map(Random.bounded_u8(0, 100), |n| "${n.to_str()}%")
+	## ```
+	map : Generator(a), (a -> b) -> Generator(b)
+	map = Core.map
+
+	## Draw from the first generator, then the second, and combine their values.
+	## Roc uses this operation for record builders such as `{ x, y }.Random`.
+	##
+	## ```roc
+	## die = Random.bounded_u8(1, 6)
+	## total = Random.map2(die, die, |a, b| a + b)
+	## ```
+	map2 : Generator(a), Generator(b), (a, b -> c) -> Generator(c)
+	map2 = Core.map2
+
+	## Use the first draw to choose the next generator.
+	##
+	## ```roc
+	## length = Random.bounded_u64(1, 10)
+	## bytes = Random.chain(length, |n| Random.list(Random.u8, n))
 	## ```
 	chain : Generator(a), (a -> Generator(b)) -> Generator(b)
-	chain = |first_generator, func| {
-		|state| {
-			{ value, state: next_state } = first_generator(state)
-			func(value)(next_state)
-		}
-	}
+	chain = Core.chain
 
-	## Generate a list of random values.
-	## ```
-	## generate_10_random_u8s : Generator(List(U8))
-	## generate_10_random_u8s =
-	##     Random.list(Random.u8, 10)
+	## Draw `length` values from `generator` in order.
+	##
+	## ```roc
+	## five_dice = Random.list(Random.bounded_u8(1, 6), 5)
 	## ```
 	list : Generator(a), U64 -> Generator(List(a))
-	list = |generator, length| {
-		|var $state| {
-			var $result = List.with_capacity(length)
-			var $remaining = length
+	list = Core.list
 
-			while $remaining > 0 {
-				{ value: item, state: $state } = generator($state)
-				$result = $result.append(item)
-				$remaining = $remaining - 1
-			}
-
-			{ value: $result, state: $state }
-		}
-	}
-
-	## Given a `List` generate a shuffled version of that `List`
+	## Return a uniformly shuffled copy of `items` using Fisher-Yates.
+	##
+	## ```roc
+	## order = Random.shuffle(["Ada", "Bo", "Cy"])
+	## ```
 	shuffle : List(a) -> Generator(List(a))
-	shuffle = |items| {
-		# TODO: does this create a longstanding reference to the unshuffled
-		# items potentially preventing mutation optimization at the
-		# `shuffle` usage site?
-		|var $state| {
-			if (items.len() < 2) return { value: items, state: $state }
-
-			var $items = items
-			for i in (1..<items.len()).iter_rev() {
-				{ value: choice_i, state: $state } =
-					bounded_u64(0, i)($state)
-				$items = match $items.swap(i, choice_i) {
-					Ok(l) => l
-					Err(_) => {
-						crash "error in `Random.shuffle`"
-					}
+	shuffle = |items|
+		|State.(inner)|
+			match inner {
+				Xoshiro(x) => {
+					{ value, state } = Xoshiro.shuffle(items)(x)
+					{ value, state: State.(Xoshiro(state)) }
+				}
+				Pcg(p) => {
+					{ value, state } = Pcg.shuffle(items)(p)
+					{ value, state: State.(Pcg(state)) }
+				}
+				Philox(ph) => {
+					{ value, state } = Philox.shuffle(items)(ph)
+					{ value, state: State.(Philox(state)) }
 				}
 			}
 
-			{ value: $items, state: $state }
-		}
-	}
-
-	## A `Generator` that generates `Bool.True` or `Bool.False` with equal probabilty
+	## A `Generator` that produces `True` or `False` with equal probability.
+	##
+	## ```roc
+	## heads = Random.step(Random.init({ seed: 42 }), Random.bool).value
+	## ```
 	bool : Generator(Bool)
-	bool = u32 |> map(U32.is_odd)
+	bool = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.bool(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.bool(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.bool(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-	## A `Generator` for the full range of 8-bit unsigned integers
+	## A `Generator` for the full range of 8-bit unsigned integers.
+	##
+	## ```roc
+	## red = Random.step(Random.init({ seed: 42 }), Random.u8).value
+	## ```
 	u8 : Generator(U8)
-	# NOTE: We are just taking the bottom 8 bits of the generated `U32` value
-	# Some backing generators have worse statistical properties in the low-order bits
-	# and it would be wise to use the upper 8 bits instead, but according to the pcg
-	# paper (M.E. O'Neill) this backing generator has good statistical quality throughout
-	# all the bits (perhaps from the good high bits being rotated/shifted around etc)
-	u8 = u32 |> map(U32.to_u8_wrap)
+	u8 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.u8(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.u8(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.u8(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-	## Construct a `Generator` for 8-bit unsigned integers between two boundaries (inclusive)
+	## Construct a `Generator` for 8-bit unsigned integers between two bounds (inclusive).
+	##
+	## ```roc
+	## die = Random.bounded_u8(1, 6)
+	## ```
 	bounded_u8 : U8, U8 -> Generator(U8)
-	bounded_u8 = |x, y| bounded_u32_helper(x, y) |> map(U32.to_u8_wrap)
+	bounded_u8 = |x, y| dispatch(Xoshiro.bounded_u8(x, y), Pcg.bounded_u8(x, y), Philox.bounded_u8(x, y))
 
-	## A `Generator` for the full range of 8-bit signed integers
+	## A `Generator` for the full range of 8-bit signed integers.
+	##
+	## ```roc
+	## offset = Random.step(Random.init({ seed: 42 }), Random.i8).value
+	## ```
 	i8 : Generator(I8)
-	i8 = u32 |> map(U32.to_i8_wrap)
+	i8 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.i8(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.i8(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.i8(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-	## Construct a `Generator` for 8-bit signed integers between two boundaries (inclusive)
+	## Construct a `Generator` for 8-bit signed integers between two bounds (inclusive).
+	##
+	## ```roc
+	## shift = Random.bounded_i8(-5, 5)
+	## ```
 	bounded_i8 : I8, I8 -> Generator(I8)
-	bounded_i8 = |x, y| bounded_i32_helper(x, y) |> map(I32.to_i8_wrap)
+	bounded_i8 = |x, y| dispatch(Xoshiro.bounded_i8(x, y), Pcg.bounded_i8(x, y), Philox.bounded_i8(x, y))
 
-	## A `Generator` for the full range of 16-bit unsigned integers
+	## A `Generator` for the full range of 16-bit unsigned integers.
+	##
+	## ```roc
+	## word = Random.step(Random.init({ seed: 42 }), Random.u16).value
+	## ```
 	u16 : Generator(U16)
-	u16 = u32 |> map(U32.to_u16_wrap)
+	u16 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.u16(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.u16(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.u16(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-	## Construct a `Generator` for 16-bit unsigned integers between two boundaries (inclusive)
+	## Construct a `Generator` for 16-bit unsigned integers between two bounds (inclusive).
+	##
+	## ```roc
+	## port = Random.bounded_u16(8000, 9000)
+	## ```
 	bounded_u16 : U16, U16 -> Generator(U16)
-	bounded_u16 = |x, y| bounded_u32_helper(x, y) |> map(U32.to_u16_wrap)
+	bounded_u16 = |x, y| dispatch(Xoshiro.bounded_u16(x, y), Pcg.bounded_u16(x, y), Philox.bounded_u16(x, y))
 
-	## A `Generator` for the full range of 16-bit signed integers
+	## A `Generator` for the full range of 16-bit signed integers.
+	##
+	## ```roc
+	## amplitude = Random.step(Random.init({ seed: 42 }), Random.i16).value
+	## ```
 	i16 : Generator(I16)
-	i16 = u32 |> map(U32.to_i16_wrap)
+	i16 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.i16(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.i16(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.i16(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-	## Construct a `Generator` for 16-bit signed integers between two boundaries (inclusive)
+	## Construct a `Generator` for 16-bit signed integers between two bounds (inclusive).
+	##
+	## ```roc
+	## sample = Random.bounded_i16(-1000, 1000)
+	## ```
 	bounded_i16 : I16, I16 -> Generator(I16)
-	bounded_i16 = |x, y| bounded_i32_helper(x, y) |> map(I32.to_i16_wrap)
+	bounded_i16 = |x, y| dispatch(Xoshiro.bounded_i16(x, y), Pcg.bounded_i16(x, y), Philox.bounded_i16(x, y))
 
-	## A `Generator` for the full range of 32-bit unsigned integers
+	## A `Generator` for the full range of 32-bit unsigned integers.
+	##
+	## ```roc
+	## pixel = Random.step(Random.init({ seed: 42 }), Random.u32).value
+	## ```
 	u32 : Generator(U32)
-	u32 = |state| {
-		value = state |> permute
-		next_state = state |> update
+	u32 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.u32(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.u32(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.u32(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-		{ value, state: next_state }
-	}
-
-	## Construct a `Generator` for 32-bit unsigned integers between two boundaries (inclusive)
+	## Construct a `Generator` for 32-bit unsigned integers between two bounds (inclusive).
+	##
+	## ```roc
+	## score = Random.bounded_u32(25, 75)
+	## ```
 	bounded_u32 : U32, U32 -> Generator(U32)
-	bounded_u32 = |x, y| bounded_u32_helper(x, y)
+	bounded_u32 = |x, y| dispatch(Xoshiro.bounded_u32(x, y), Pcg.bounded_u32(x, y), Philox.bounded_u32(x, y))
 
-	## A `Generator` for the full range of 32-bit signed integers
+	## A `Generator` for the full range of 32-bit signed integers.
+	##
+	## ```roc
+	## position = Random.step(Random.init({ seed: 42 }), Random.i32).value
+	## ```
 	i32 : Generator(I32)
-	i32 = u32 |> map(U32.to_i32_wrap)
+	i32 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.i32(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.i32(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.i32(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-	## Construct a `Generator` for 32-bit signed integers between two boundaries (inclusive)
+	## Construct a `Generator` for 32-bit signed integers between two bounds (inclusive).
+	##
+	## ```roc
+	## coordinate = Random.bounded_i32(-100, 100)
+	## ```
 	bounded_i32 : I32, I32 -> Generator(I32)
-	bounded_i32 = |x, y| bounded_i32_helper(x, y)
+	bounded_i32 = |x, y| dispatch(Xoshiro.bounded_i32(x, y), Pcg.bounded_i32(x, y), Philox.bounded_i32(x, y))
 
-	## A `Generator` for the full range of 64-bit unsigned integers
+	## A `Generator` for the full range of 64-bit unsigned integers.
+	##
+	## ```roc
+	## seed = Random.step(Random.init({ seed: 42 }), Random.u64).value
+	## ```
 	u64 : Generator(U64)
-	u64 = {
-		component_generator : Generator({ hi : U32, lo : U32 })
-		component_generator = {
-			hi: u32,
-			lo: u32,
-		}.Random
+	u64 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.u64(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.u64(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.u64(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-		component_generator
-			|> map(
-				|{ hi, lo }| {
-					hi_shifted = hi.to_u64().shl_wrap(32)
-					hi_shifted.bitwise_or(lo.to_u64())
-				},
-			)
-	}
-
-	## Construct a `Generator` for 64-bit unsigned integers between two boundaries (inclusive)
+	## Construct a `Generator` for 64-bit unsigned integers between two bounds (inclusive).
+	##
+	## ```roc
+	## index = Random.bounded_u64(0, 9999)
+	## ```
 	bounded_u64 : U64, U64 -> Generator(U64)
-	bounded_u64 = |x, y| {
-		(minimum, maximum) = sort(x, y)
+	bounded_u64 = |x, y| dispatch(Xoshiro.bounded_u64(x, y), Pcg.bounded_u64(x, y), Philox.bounded_u64(x, y))
 
-		range = match (maximum - minimum).plus_try(1) {
-			# we need full range `U64` generator
-			Err(Overflow) => return Random.u64
-			Ok(r) => r
-		}
-
-		|var $state| {
-			{ value: offset, state: $state } =
-				u64_exclusive_range_unbiased(range)($state)
-			{ value: minimum + offset, state: $state }
-		}
-	}
-
-	## A `Generator` for the full range of 64-bit signed integers
+	## A `Generator` for the full range of 64-bit signed integers.
+	##
+	## ```roc
+	## delta = Random.step(Random.init({ seed: 42 }), Random.i64).value
+	## ```
 	i64 : Generator(I64)
-	i64 = u64 |> map(U64.to_i64_wrap)
+	i64 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.i64(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.i64(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.i64(ph)
+				{ value, state: State.(Philox(state)) }
+			}
+		}
 
-	## Construct a `Generator` for 64-bit signed integers between two boundaries (inclusive)
+	## Construct a `Generator` for 64-bit signed integers between two bounds (inclusive).
+	##
+	## ```roc
+	## time_offset = Random.bounded_i64(-5000, 5000)
+	## ```
 	bounded_i64 : I64, I64 -> Generator(I64)
-	bounded_i64 = |x, y| {
-		(minimum, maximum) = sort(x, y)
+	bounded_i64 = |x, y| dispatch(Xoshiro.bounded_i64(x, y), Pcg.bounded_i64(x, y), Philox.bounded_i64(x, y))
 
-		range = match I64.abs_diff(maximum, minimum).plus_try(1) {
-			# we need full range `U64` generator
-			Err(Overflow) => return Random.i64
-			Ok(r) => r
+	## Draw a float in `[lo, hi)`. NaN and infinite bounds give
+	## `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
+	##
+	## ```roc
+	## opacity = Random.f32(0.0, 1.0)?
+	## ```
+	f32 : F32, F32 -> Try(Generator(F32), [NonFiniteBounds, EmptyRange])
+	f32 = |lo, hi| Core.f32_with(lo, hi, half_open_f32)
+
+	## Draw a float in `[lo, hi)`. NaN and infinite bounds give
+	## `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
+	##
+	## ```roc
+	## angle = Random.f64(0.0, 360.0)?
+	## ```
+	f64 : F64, F64 -> Try(Generator(F64), [NonFiniteBounds, EmptyRange])
+	f64 = |lo, hi| Core.f64_with(lo, hi, half_open_f64)
+
+	## Draw a midpoint in `[2^-53, 1 - 2^-53]`. Both 0 and 1 are excluded,
+	## so you can pass the result to a logarithm or an inverse CDF.
+	##
+	## ```roc
+	## probability = Random.step(Random.init({ seed: 42 }), Random.unit_open_f64).value
+	## ```
+	unit_open_f64 : Generator(F64)
+	unit_open_f64 = |State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = Xoshiro.unit_open_f64(x)
+				{ value, state: State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = Pcg.unit_open_f64(p)
+				{ value, state: State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = Philox.unit_open_f64(ph)
+				{ value, state: State.(Philox(state)) }
+			}
 		}
 
-		|var $state| {
-			{ value: offset, state: $state } =
-				u64_exclusive_range_unbiased(range)($state)
+	## Standard normal distribution N(0, 1) using one open-interval uniform draw.
+	##
+	## ```roc
+	## noise = Random.list(Random.standard_normal, 100)
+	## ```
+	standard_normal : Generator(F64)
+	standard_normal = Distributions.standard_normal(unit_open_f64)
 
-			offset_i64 = offset.to_i64_wrap()
+	## Standard exponential distribution Exp(1) using one open-interval uniform draw.
+	##
+	## ```roc
+	## waits = Random.list(Random.standard_exponential, 10)
+	## ```
+	standard_exponential : Generator(F64)
+	standard_exponential = Distributions.standard_exponential(unit_open_f64)
 
-			value = add_wrap_i64(minimum, offset_i64)
+	## Return `True` with probability `p`. A NaN or a value outside
+	## `[0, 1]` gives `Err(InvalidProbability)`.
+	##
+	## ```roc
+	## heads = Random.bernoulli(0.5)?
+	## ```
+	bernoulli : F64 -> Try(Generator(Bool), [InvalidProbability])
+	bernoulli = |p| Distributions.bernoulli(unit_open_f64, p)
 
-			{ value, state: $state }
-		}
-	}
+	## Count failures before the first success. For `p = 1`, the count
+	## is always zero. Returns `Err(InvalidProbability)` unless `0 < p <= 1`.
+	##
+	## ```roc
+	## retries = Random.geometric(0.8)?
+	## ```
+	geometric : F64 -> Try(Generator(U64), [InvalidProbability])
+	geometric = |p| Distributions.geometric(unit_open_f64, p)
 
-	## `Generator` for an `F32` between two values excluding the high one
-	## It is generally recommended NOT to use this when your intention is to convert
-	## the floating point number to an integer due to potential rounding errors
-	## etc, prefer the `bounded_*` integer generators for those cases
-	f32 : F32, F32 -> Generator(F32)
-	f32 = |lo, hi| {
-		# This generator is aimed at a balance between performance/simplicity and
-		# statistical correctness. It will always produce a value less than the high
-		# bound (important if someone is converting this to an array index)
-		#
-		# we start with an equally distributed `F32` in [1.0 .. 2.0) then
-		# scale and offset it to the desired output range
-		#
-		# Keep in sync with `Random.f64`
+	## Normal (Gaussian) distribution with optional truncation.
+	##
+	## Defaults to `mean: 0.0`, `std_dev: 1.0`, `bounds: Unbounded`. Returns
+	## `Err(InvalidParams)` for non-finite parameters, `std_dev <= 0.0`, or
+	## invalid bounds, and `Err(TruncationMassTooSmall)` if the truncated
+	## interval retains less than `1e-12` probability mass.
+	##
+	## ```roc
+	## latency = Random.normal({ mean: 50.0, std_dev: 8.0, bounds: Above(0.0) })?
+	## ```
+	normal : NormalConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
+	normal = |config| Distributions.normal(unit_open_f64, config)
 
-		width = hi - lo
+	## Draw a positive value whose natural logarithm is normal.
+	## `mu` and `sigma` describe the logarithm and default to 0 and 1.
+	## Bounds apply to the output in its original units.
+	##
+	## Returns `Err(InvalidParams)` for non-finite parameters, non-positive
+	## `sigma` or invalid bounds. Truncation must retain at least `1e-12`
+	## of the probability mass.
+	##
+	## ```roc
+	## size = Random.log_normal({ mu: 2.0, sigma: 0.5 })?
+	## ```
+	log_normal : LogNormalConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
+	log_normal = |config| Distributions.log_normal(unit_open_f64, config)
 
-		input_is_valid = lo.is_finite()
-			and hi.is_finite()
-			and width.is_finite()
-			and width.is_positive()
+	## Exponential distribution with `rate > 0.0` (mean `1.0 / rate`).
+	##
+	## Defaults to `rate: 1.0`. Returns `Err(InvalidRate)` if `rate <= 0.0` or
+	## non-finite.
+	##
+	## ```roc
+	## wait_secs = Random.exponential({ rate: 0.25 })?
+	## ```
+	exponential : ExponentialConfig -> Try(Generator(F64), [InvalidRate])
+	exponential = |config| Distributions.exponential(unit_open_f64, config)
 
-		expect input_is_valid
+	## Triangular distribution on `[lo, hi]` with peak `mode` and optional truncation.
+	##
+	## Defaults to `lo: 0.0`, `hi: 1.0`, `mode: 0.5`, `bounds: Unbounded`.
+	## Requires finite `lo <= mode <= hi` with `lo < hi`.
+	##
+	## ```roc
+	## duration = Random.triangular({ lo: 1.0, mode: 3.0, hi: 8.0 })?
+	## ```
+	triangular : TriangularConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
+	triangular = |config| Distributions.triangular(unit_open_f64, config)
 
-		Random.u32
-			|> map(
-				|rand| {
-					if (!input_is_valid) return lo
+	## Gamma distribution with `shape > 0.0` and `scale > 0.0` (default `1.0`).
+	##
+	## Uses Marsaglia-Tsang with a `shape < 1.0` boost. Mean is `shape * scale`.
+	##
+	## ```roc
+	## amount = Random.gamma({ shape: 2.5, scale: 4.0 })?
+	## ```
+	gamma : GammaConfig -> Try(Generator(F64), [InvalidParams])
+	gamma = |config| Distributions.gamma(unit_open_f64, config)
 
-					# these bits hold just the exponent for the range [1.0 .. 2.0)
-					exponent_bits = F32.to_bits(1.0)
+	## Draw a proportion with mean `alpha / (alpha + beta)`. Both shapes
+	## must be finite and positive. Extreme shapes can round to 0 or 1.
+	##
+	## ```roc
+	## click_rate = Random.beta({ alpha: 2.0, beta: 8.0 })?
+	## ```
+	beta : BetaConfig -> Try(Generator(F64), [InvalidParams])
+	beta = |config| Distributions.beta(unit_open_f64, config)
 
-					# random mantissa of 1.xxxxxx from lowest 23 bits of rand
-					mantissa_bits = U32.bitwise_and(rand, 0x007f_ffff)
+	## Draw an event count for a finite rate `lambda >= 0`. Both optional
+	## bounds, `min` and `max`, are inclusive.
+	##
+	## Reversed bounds or excluding the only possible count at rate 0
+	## give `Err(EmptySupport)`. A table that needs more than 1,048,576
+	## entries gives `Err(SupportTooWide)`. Build it once for repeated draws.
+	##
+	## ```roc
+	## arrivals = Random.poisson({ lambda: 3.5, min: 1 })?
+	## ```
+	poisson : PoissonConfig -> Try(Generator(U64), [InvalidParams, EmptySupport, SupportTooWide])
+	poisson = |config| Distributions.poisson(unit_open_f64, config)
 
-					float_bits = U32.bitwise_or(exponent_bits, mantissa_bits)
+	## Count successes in `trials` attempts with the same `probability`
+	## in `[0, 1]`. Optional `min` and `max` bounds include both ends.
+	## If they exclude all possible counts, construction returns `Err(EmptySupport)`.
+	##
+	## ```roc
+	## heads = Random.binomial({ trials: 10, probability: 0.5 })?
+	## ```
+	binomial : BinomialConfig -> Try(Generator(U64), [InvalidParams, EmptySupport, SupportTooWide])
+	binomial = |config| Distributions.binomial(unit_open_f64, config)
 
-					float_1_to_2 = F32.from_bits(float_bits)
+	## Select a generator by relative weight in `O(log K)` time, then run it.
+	## Weights must be finite and non-negative with a positive finite sum.
+	## Zero-weight generators are skipped.
+	##
+	## ```roc
+	## rain_mm = Random.weighted(
+	##     { weight: 3.0, generator: Random.static(0.0) },
+	##     [{ weight: 1.0, generator: Random.f64(1.0, 10.0)? }],
+	## )?
+	## ```
+	weighted : { weight : F64, generator : Generator(a) }, List({ weight : F64, generator : Generator(a) }) -> Try(Generator(a), [InvalidWeights])
+	weighted = |first, rest| Distributions.weighted(unit_open_f64, first, rest)
 
-					# bring that float down to [0.0 .. 1.0)
-					ratio = float_1_to_2 - 1.0
+	## Select and run a generator from a list. An empty list gives
+	## `Err(ListWasEmpty)`. Invalid weights or a sum that is zero or
+	## non-finite give `Err(InvalidWeights)`.
+	##
+	## ```roc
+	## reward = Random.weighted_try([
+	##     { weight: 9.0, generator: Random.static(0.U8) },
+	##     { weight: 1.0, generator: Random.bounded_u8(1, 6) },
+	## ])?
+	## ```
+	weighted_try : List({ weight : F64, generator : Generator(a) }) -> Try(Generator(a), [ListWasEmpty, InvalidWeights])
+	weighted_try = |entries| Distributions.weighted_try(unit_open_f64, entries)
 
-					result = lo + (width * ratio)
-
-					# in pathological rounding cases `result` can be too high
-					# if this happens, step down to the nearest valid value below `hi`
-					if result >= hi {
-						step_down_f32(hi)
-					} else {
-						result
-					}
-				},
-			)
-	}
-
-	## `Generator` for an `F64` between two values excluding the high one
-	## It is generally recommended NOT to use this when your intention is to convert
-	## the floating point number to an integer due to potential rounding errors
-	## etc, prefer the `bounded_*` integer generators for those cases
-	f64 : F64, F64 -> Generator(F64)
-	f64 = |lo, hi| {
-		# see commentary on `Random.f32` (these must be kept in sync!)
-
-		width = hi - lo
-
-		input_is_valid = lo.is_finite()
-			and hi.is_finite()
-			and width.is_finite()
-			and width.is_positive()
-
-		expect input_is_valid
-
-		Random.u64
-			|> map(
-				|rand| {
-					if (!input_is_valid) return lo
-
-					# these bits hold just the exponent for the range [1.0 .. 2.0)
-					exponent_bits = F64.to_bits(1.0)
-
-					# random mantissa of 1.xxxxxx from lowest 52 bits of rand
-					mantissa_bits = U64.bitwise_and(rand, 0x000f_ffff_ffff_ffff)
-
-					float_bits = U64.bitwise_or(exponent_bits, mantissa_bits)
-
-					float_1_to_2 = F64.from_bits(float_bits)
-
-					# bring that float down to [0.0 .. 1.0)
-					ratio = float_1_to_2 - 1.0
-
-					result = lo + (width * ratio)
-
-					# in pathological rounding cases `result` can be too high
-					# if this happens, step down to the nearest valid value below `hi`
-					if result >= hi {
-						step_down_f64(hi)
-					} else {
-						result
-					}
-				},
-			)
-	}
-
-	## Creates a `Generator` that randomly chooses from a series of items.
-	## The first item is given explicitly as the first argument to ensure that
-	## there's always at least one item to choose from. See `Random.choice_try`
-	## for an alternative that checks for an empty `List`.
+	## Choose uniformly from `first` and `rest` (always non-empty).
+	## Choosing from a single item consumes one `u64` draw.
+	##
+	## ```roc
+	## suit = Random.choice("Hearts", ["Diamonds", "Clubs", "Spades"])
+	## ```
 	choice : a, List(a) -> Generator(a)
-	choice = |first, rest| {
-		num_choices = 1 + rest.len()
+	choice = |first, rest| Core.choice_with(first, rest, below_u64)
 
-		# subtract 1 because bounded_u64 uses an inclusive range
-		choice_index_generator = Random.bounded_u64(0, num_choices - 1)
-
-		choice_index_generator
-			|> map(
-				|choice_index| {
-					if choice_index == 0 {
-						first
-					} else {
-						rest_index = choice_index - 1
-						match rest.get(rest_index) {
-							Ok(item) => item
-							Err(OutOfBounds) => {
-								crash "Random.choice: index out of bounds"
-							}
-						}
-					}
-				},
-			)
-	}
-
-	## Creates a `Generator` that randomly chooses an item from a `List`.
-	## Returns `Err(ListWasEmpty)` upon construction if given an empty `List`.
-	## See `Random.choice` for a version that cannot return an error.
+	## Choose uniformly from `items`, returning `Err(ListWasEmpty)` if empty.
+	##
+	## ```roc
+	## player = Random.choice_try(["Ada", "Bo", "Cy"])?
+	## ```
 	choice_try : List(a) -> Try(Generator(a), [ListWasEmpty])
-	choice_try = |items| {
+	choice_try = |items|
 		match items {
 			[] => Err(ListWasEmpty)
 			[first, .. as rest] => Ok(choice(first, rest))
 		}
-	}
 
-	## Creates a `Generator` that randomly chooses from a series of items with
-	## an associated weight. Higher weight indicates a higher probability
-	## of selection. The weights don't need to add up to any particular value,
-	## probability is relative to the total sum of given weights.
-	## The first item is given explicitly as the first argument to ensure that
-	## there's always at least one item to choose from.
-	## See `Random.choice_weighted_try` for an alternative that checks for an
-	## empty `List`
-	choice_weighted : (a, F64), List((a, F64)) -> Generator(a)
-	choice_weighted = |first, rest| {
-		validate_weight = |weight| {
-			expect weight.is_finite() and weight >= 0.0
-			if (weight.is_finite()) weight.abs() else 0.0
-		}
+	## Select a value by relative weight in `O(log K)` time per draw.
+	## All-zero weights use the same uniform draw as `choice`. A single
+	## item consumes one `u64` draw, even when its weight is zero.
+	## Positive infinite weights split the draw equally and exclude finite weights.
+	## The first invalid weight gives
+	## `Err(NegativeWeight(index))` or `Err(NaNWeight(index))`. Indices start at zero.
+	##
+	## ```roc
+	## rarity = Random.choice_weighted(("Common", 7.0), [("Rare", 1.0)])?
+	## ```
+	choice_weighted : (a, F64), List((a, F64)) -> Try(Generator(a), [NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, half_open_f64, below_u64)
 
-		# TODO: using noisy concat version due to current compiler bug
-		all_choices_iter =
-			(Iter.single(first).concat(rest.iter()))
-				.map(|(item, weight)| (item, validate_weight(weight)))
-
-		total_weight = all_choices_iter.map(|(_, weight)| weight).sum()
-
-		Random.f64(0.0, total_weight)
-			|> map(
-				|rand| {
-					var $cumulative_sum = 0.0
-
-					for (item, weight) in all_choices_iter {
-						$cumulative_sum = $cumulative_sum + weight
-						if (rand < $cumulative_sum) return item
-					}
-
-					# we can only get here due to rounding error, just return last item
-					last_choice = rest.last().ok_or(first)
-					last_choice.0
-				},
-			)
-	}
-
-	## Creates a `Generator` that randomly chooses from a series of items with
-	## an associated weight. Higher weight indicates higher a higher probability
-	## of selection. The weights don't need to add up to any particular value,
-	## probability is relative to the total sum of given weights.
-	## Returns `Err(ListWasEmpty)` upon construction if given an empty `List`.
-	## See `Random.choice_weighted` for a version that cannot return an error.
-	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty])
-	choice_weighted_try = |items| {
-		match items {
-			[] => Err(ListWasEmpty)
-			[first, .. as rest] => Ok(choice_weighted(first, rest))
-		}
-	}
+	## Choose from a list of weighted items, returning `Err(ListWasEmpty)` if empty.
+	## The same weight and state advancement rules as `choice_weighted` apply.
+	##
+	## ```roc
+	## terrain = Random.choice_weighted_try([("Water", 7.0), ("Land", 3.0)])?
+	## ```
+	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty, NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted_try = |items| Core.choice_weighted_try_with(items, half_open_f64, below_u64)
 }
 
-# Helpers for the above constructors -------------------------------------------
+# Internal helpers -------------------------------------------------------------
 
-# Generate a random U32 in the range `[0, range)` returning the new state of
-# the backing PCG See [www.pcg-random.org/posts/bounded-rands.html](https://www.pcg-random.org/posts/bounded-rands.html)
-# Ported from PCG-C implementation. If a truly random generator was backing
-# this, technically there would be a very very slim chance of this while loop
-# never terminating, but because the backing PCG in this implementation is well
-# distributed in its values over time, it will quickly find a value that
-# doesn't suffer from a bias toward lower numbers in the range.
-# The pathological value for `range` is slightly larger than `2**31` causing
-# almost half of generated candidates to be rejected. In practice, with small
-# `range` values, there is an extremely miniscule chance of generating even a
-# single value that needs to be rejected.
-u32_exclusive_range_unbiased : U32 -> Generator(U32)
-u32_exclusive_range_unbiased = |range| {
-	|var $state| {
-		threshold = negate_wrap_u32(range) % range
+dispatch : Xoshiro.Generator(a), Pcg.Generator(a), Philox.Generator(a) -> Random.Generator(a)
+dispatch = |xoshiro_gen, pcg_gen, philox_gen|
+	|Random.State.(inner)|
+		match inner {
+			Xoshiro(x) => {
+				{ value, state } = xoshiro_gen(x)
+				{ value, state: Random.State.(Xoshiro(state)) }
+			}
+			Pcg(p) => {
+				{ value, state } = pcg_gen(p)
+				{ value, state: Random.State.(Pcg(state)) }
+			}
+			Philox(ph) => {
+				{ value, state } = philox_gen(ph)
+				{ value, state: Random.State.(Philox(state)) }
+			}
+		}
 
-		while True {
-			{ value: x, state: $state } = Random.u32($state)
-			if x >= threshold {
-				return { value: x % range, state: $state }
+half_open_f32 : Random.Generator(F32)
+half_open_f32 = dispatch(Core.map(Xoshiro.u64, Core.high_f32), Core.map(Pcg.u32, Core.pcg_f32), Core.map(Philox.u64, Core.high_f32))
+
+half_open_f64 : Random.Generator(F64)
+half_open_f64 = dispatch(Core.map(Xoshiro.u64, Core.high_f64), Core.map(Pcg.u64, Core.pcg_f64), Core.map(Philox.u64, Core.high_f64))
+
+# Core.choice_with always supplies 1 + rest.len(), including the all-zero fallback.
+below_u64 : U64 -> Random.Generator(U64)
+below_u64 = |range| Random.bounded_u64(0, range - 1)
+
+default_pcg_sequence_id : U32
+default_pcg_sequence_id = U32.shr_zf_wrap(2_891_336_453, 1)
+
+splitmix64_gamma : U64
+splitmix64_gamma = 0x9e37_79b9_7f4a_7c15
+
+splitmix64_mix : U64 -> U64
+splitmix64_mix = |x| {
+	z1 = x.bitwise_xor(x.shr_zf_wrap(30)).times_wrap(0xbf58_476d_1ce4_e5b9)
+	z2 = z1.bitwise_xor(z1.shr_zf_wrap(27)).times_wrap(0x94d0_49bb_1331_11eb)
+	z2.bitwise_xor(z2.shr_zf_wrap(31))
+}
+
+# For a fixed seed, the mixer is a permutation: both multipliers are odd,
+# xor-shifts are invertible and XOR with seed_mixed is its own inverse.
+# Stream zero uses the original seed. Swap the displaced mixer output into
+# the one non-zero stream (if any) that would otherwise reuse that seed.
+mix_seed_and_stream : U64, U64 -> U64
+mix_seed_and_stream = |seed, stream| {
+	seed_mixed = splitmix64_mix(seed.plus_wrap(splitmix64_gamma))
+	stream_mixed = splitmix64_mix(stream.times_wrap(0xbf58_476d_1ce4_e5b9).plus_wrap(splitmix64_gamma))
+	mixed = seed_mixed.bitwise_xor(stream_mixed)
+	if (mixed == seed) seed_mixed.bitwise_xor(splitmix64_mix(splitmix64_gamma)) else mixed
+}
+
+# Each group permutes the 31-bit variant offsets. At a fixed offset, XOR
+# with a distinct 32-bit group gives a distinct seed for every ID below 2^63.
+# Mask the offset first so the discarded variant bit cannot cancel a group bit.
+pcg_stream : U32, U64 -> Pcg.State
+pcg_stream = |seed, stream| {
+	group = stream.shr_zf_wrap(31)
+	mixed = splitmix64_mix(group)
+	offset = stream.to_u32_wrap().bitwise_xor(mixed.to_u32_wrap()).bitwise_and(0x7fff_ffff)
+	phase = if (group <= 0xffff_ffff) group.to_u32_wrap() else mixed.shr_zf_wrap(32).to_u32_wrap()
+
+	# Within a group, let k be the lowest bit where two offsets differ.
+	# Odd multiplication preserves that difference in the seeds, while
+	# increments (2 * sequence_id + 1) agree through bit k. PCG's odd
+	# multiplier then keeps bit k different at every aligned 32-bit step.
+	position = phase.bitwise_xor(offset.times_wrap(0x9e37_79b9))
+	Pcg.seed_variant(seed.bitwise_xor(position), default_pcg_sequence_id.plus_wrap(offset))
+}
+
+# Tests ------------------------------------------------------------------------
+
+test_many_seeds : (U64 -> Bool) -> Bool
+test_many_seeds = |predicate| {
+	var $ok = True
+	for seed_num in 0.U64..<100 {
+		$ok = $ok and predicate(seed_num)
+	}
+	$ok
+}
+
+## Default Random.init matches Advanced.Xoshiro bit for bit.
+expect {
+	default_vals = Random.list(Random.u64, 5)(Random.init({ seed: 42 })).value
+	xoshiro_vals = Xoshiro.list(Xoshiro.u64, 5)(Xoshiro.seed(42)).value
+	default_vals == xoshiro_vals
+}
+
+## Random.init with algorithm: Pcg matches Advanced.Pcg bit for bit.
+expect {
+	pcg_via_front_door = Random.list(Random.u32, 6)(Random.init({ seed: 42, algorithm: Pcg })).value
+	pcg_direct = Pcg.list(Pcg.u32, 6)(Pcg.seed(42)).value
+	pcg_via_front_door == pcg_direct
+}
+
+## Random.init with algorithm: Philox matches Advanced.Philox bit for bit.
+expect {
+	philox_via_front_door = Random.list(Random.u64, 6)(Random.init({ seed: 42, algorithm: Philox })).value
+	philox_direct = Philox.list(Philox.u64, 6)(Philox.seed(42)).value
+	philox_via_front_door == philox_direct
+}
+
+## Non-zero preimages of the seed under the old Xoshiro stream permutation.
+## Each must now use the value displaced by the stream-zero compatibility rule.
+expect {
+	cases = [
+		(1.U64, 0xb957_7946_2005_0a15.U64, 0x732a_85d5_f21f_916e.U64),
+		(42, 0xa811_4697_81e0_95f8, 0x5ff7_9a1f_54f6_a33a),
+		(1234, 0x4ceb_87a6_ad20_32f2, 0x592c_5e22_5405_d174),
+		(U64.highest, 0xf120_9009_7fea_9147, 0x06f9_d94e_6078_e18f),
+	]
+	cases.all(
+		|(seed, stream, displaced)| {
+			zero = Random.init({ seed: seed })
+			other = Random.init({ seed, stream })
+			zero == Random.from_xoshiro(Xoshiro.seed(seed))
+				and other == Random.from_xoshiro(Xoshiro.seed(displaced))
+				and other != zero
+				and Random.list(Random.u64, 4)(other).value != Random.list(Random.u64, 4)(zero).value
+		},
+	)
+}
+
+## A single-bit difference in an ID must reach the initial state, including
+## bits 31, 32, and 63. Compare states rather than individual output words.
+expect {
+	var $ok = True
+	for algorithm in [Xoshiro, Pcg, Philox] {
+		for stream in [0.U64, 0x1357_9bdf_2468_ace0, U64.highest] {
+			base = Random.init({ seed: 42, algorithm, stream })
+			for bit in 0.U8..<64 {
+				changed = stream.bitwise_xor((1.U64).shl_wrap(bit))
+				$ok = $ok and base != Random.init({ seed: 42, algorithm, stream: changed })
 			}
 		}
 	}
+	$ok
 }
 
-# see `u32_exclusive_range_unbiased` for commentary
-u64_exclusive_range_unbiased : U64 -> Generator(U64)
-u64_exclusive_range_unbiased = |range| {
-	|var $state| {
-		threshold = negate_wrap_u64(range) % range
+## Pin the PCG variant and phase, including IDs in other groups that select
+## the default variant. The last three must each use a different seed.
+expect {
+	[
+		(0.U64, 0.U32, 0.U32),
+		(1, 1, 0x9e37_79b9),
+		(0x3fff_ffff, 0x3fff_ffff, 0xa1c8_8647),
+		(0x4000_0000, 0x4000_0000, 0x4000_0000),
+		(0x7fff_ffff, 0x7fff_ffff, 0xe1c8_8647),
+		(0x900b_05e5, 0, 1),
+		(0x1_3a2b_148a, 0, 2),
+		(0x7fff_ffff_e8c2_c97c, 0, 0xffff_ffff),
+	].all(
+		|(stream, offset, position)| {
+			expected = Pcg.seed_variant((42.U32).bitwise_xor(position), default_pcg_sequence_id.plus_wrap(offset))
+			Random.init({ seed: 42, algorithm: Pcg, stream }) == Random.from_pcg(expected)
+		},
+	)
+}
 
-		while True {
-			{ value: x, state: $state } = Random.u64($state)
-			if x >= threshold {
-				return { value: x % range, state: $state }
+## Stream 0 and 2^30 used to agree on every other word, including the high
+## half of every u64. Check both halves for each possible differing bit.
+expect {
+	var $ok = True
+	for stream in [0.U64, 0x7fff_ffff, 0x1234_5678_9abc_def0] {
+		base = Random.init({ seed: 42, algorithm: Pcg, stream })
+		for bit in 0.U8..<31 {
+			other = stream.bitwise_xor((1.U64).shl_wrap(bit))
+			var $left = base
+			var $right = Random.init({ seed: 42, algorithm: Pcg, stream: other })
+			for _ in 0..<8 {
+				a = Random.u32($left)
+				b = Random.u32($right)
+				$ok = $ok and a.value != b.value
+				$left = a.state
+				$right = b.state
 			}
 		}
 	}
+	$ok
 }
 
-# convenience function that takes inclusive ranges of `U32`s or smaller ints
-# (with lower bound offset) and dispatches to unbiased exclusive range
-# generator
-bounded_u32_helper : int, int -> Generator(U32) where [int.to_u32 : int -> U32]
-bounded_u32_helper = |x, y| {
-	(minimum, maximum) = sort(x.to_u32(), y.to_u32())
-
-	range : U32
-	range = match (maximum - minimum).plus_try(1) {
-		Ok(r) => r
-		# If absolute range doesn't fit in a U32 we need the full range generator
-		Err(Overflow) => return Random.u32
-	}
-
-	|var $state| {
-		{ value: offset, state: $state } = u32_exclusive_range_unbiased(range)($state)
-
-		value = minimum + offset
-
-		{ value, state: $state }
-	}
-}
-
-# similar to `bounded_u32_helper` but handles signed arithmetic for result
-bounded_i32_helper : int, int -> Generator(I32) where [int.to_i32 : int -> I32]
-bounded_i32_helper = |x, y| {
-	(minimum, maximum) = sort(x.to_i32(), y.to_i32())
-	range : U32
-	range = match I32.abs_diff(maximum, minimum).plus_try(1) {
-		Ok(r) => r
-		# If absolute range doesn't fit in a U32 we need the full range generator
-		Err(Overflow) => return Random.i32
-	}
-
-	|var $state| {
-		{ value: offset, state: $state } = u32_exclusive_range_unbiased(range)($state)
-
-		offset_i32 = offset.to_i32_wrap()
-
-		value = add_wrap_i32(minimum, offset_i32)
-
-		{ value, state: $state }
-	}
-}
-
-sort = |x, y|
-	if x <= y {
-		(x, y)
-	} else {
-		(y, x)
-	}
-
-# See `RXS M XS` and `PCG_DEFINE_CONSTANT(...)`
-# in the PCG C++ header (see link above).
-default_u32_permute_multiplier = 277_803_737
-
-default_u32_update_increment = 2_891_336_453
-
-default_u32_update_multiplier = 747_796_405
-
-# Take the current state and permute it with the RXS M XS algorithm,
-# returning the permuted state as a random U32, leaving the internal
-# state unchanged
-permute : Random.State -> U32
-permute = |state|
-	pcg_rxs_m_xs(state.s)
-
-# See section 6.3.4 on page 45 in the PCG paper (see link above).
-# Also see `pcg_output_rxs_m_xs_32_32` in the PCG C implementation or the
-# templated function `rxs_m_xs_mixin.output` in the PCG C++ header. The C++ version
-# is heavily templated to work on different variations of the rxs_m_xs algorithm,
-# but the variable names are more descriptive than the C version.
-pcg_rxs_m_xs : U32 -> U32
-pcg_rxs_m_xs = |state| {
-	output_bitcount = 32
-	state_bitcount = 32
-	rxs_op_bitcount = 4
-
-	rxs_shift_op = {
-		shift_amount = state_bitcount - rxs_op_bitcount
-
-		state
-			.shr_zf_wrap(shift_amount)
-			.to_u8_wrap()
-	}
-
-	first_xor_shift_amount = rxs_shift_op + rxs_op_bitcount
-
-	permute_multiplier = default_u32_permute_multiplier
-
-	final_xor_shift_amount = ((2 * output_bitcount) + 2) // 3
-
-	state
-		|> xor_shift(first_xor_shift_amount)
-		|> mul_wrap_u32(permute_multiplier)
-		|> xor_shift(final_xor_shift_amount)
-}
-
-# See section 4.1 on page 20 in the PCG paper (see link above).
-pcg_step : U32, U32, U32 -> U32
-pcg_step = |state, multiplier, increment| add_wrap_u32(mul_wrap_u32(state, multiplier), increment)
-
-# See `pcg_setseq_32_step_r` in the PCG C header (see link above).
-update : Random.State -> Random.State
-update = |state| {
-	next_s = pcg_step(state.s, default_u32_update_multiplier, state.update_increment)
-
-	{ ..state, s: next_s }
-}
-
-# Common math helpers
-
-xor_shift : U32, U8 -> U32
-xor_shift = |value, shift_amount| {
-	shifted = value.shr_zf_wrap(shift_amount)
-	value.bitwise_xor(shifted)
-}
-
-add_wrap_u32 : U32, U32 -> U32
-add_wrap_u32 = |a, b| (a.to_u64() + b.to_u64()).to_u32_wrap()
-
-add_wrap_i32 : I32, I32 -> I32
-add_wrap_i32 = |a, b| (a.to_i64() + b.to_i64()).to_i32_wrap()
-
-add_wrap_u64 : U64, U64 -> U64
-add_wrap_u64 = |a, b| (a.to_u128() + b.to_u128()).to_u64_wrap()
-
-add_wrap_i64 : I64, I64 -> I64
-add_wrap_i64 = |a, b| (a.to_i128() + b.to_i128()).to_i64_wrap()
-
-mul_wrap_u32 : U32, U32 -> U32
-mul_wrap_u32 = |a, b| (a.to_u64() * b.to_u64()).to_u32_wrap()
-
-negate_wrap_u32 : U32 -> U32
-negate_wrap_u32 = |a| a.bitwise_not() |> add_wrap_u32(1)
-
-negate_wrap_u64 : U64 -> U64
-negate_wrap_u64 = |a| a.bitwise_not() |> add_wrap_u64(1)
-
-step_down_f32 : F32 -> F32
-step_down_f32 = |a| {
-	if a.is_nan() or a == -(F32.infinity) {
-		return a
-	}
-
-	bits = if a.is_zero() {
-		# for positive zero or negative zero, return highest negative subnormal
-		0x8000_0000
-	} else if a.is_positive() {
-		# positive magnitude shrinks towards 0.0
-		# also brings F32.infinity down to F32.highest
-		F32.to_bits(a) - 1
-	} else {
-		# negative magnitude grows away from 0.0
-		# also brings F32.lowest to negative F32.infinity
-		F32.to_bits(a) + 1
-	}
-
-	F32.from_bits(bits)
-}
-
-step_down_f64 : F64 -> F64
-step_down_f64 = |a| {
-	if a.is_nan() or a == -(F64.infinity) {
-		return a
-	}
-
-	bits = if a.is_zero() {
-		# for positive zero or negative zero, return highest negative subnormal
-		0x8000_0000_0000_0000
-	} else if a.is_positive() {
-		# positive magnitude shrinks towards 0.0
-		# also brings F64.infinity down to F64.highest
-		F64.to_bits(a) - 1
-	} else {
-		# negative magnitude grows away from 0.0
-		# also brings F64.lowest to negative F64.infinity
-		F64.to_bits(a) + 1
-	}
-
-	F64.from_bits(bits)
-}
-
-# Tests
-
-test_passes_with_many_seeds : (U32 -> Bool) -> Bool
-test_passes_with_many_seeds = |test_predicate| {
-	var $all_passed = True
-
-	for seed_num in 0.U32..<100 {
-		$all_passed = $all_passed and test_predicate(seed_num)
-	}
-
-	$all_passed
-}
-
+## Philox resets the output position and increments the same stream ID modulo 2^64.
 expect {
-	always_five = Random.static(5)
-
-	test_passes_with_many_seeds(
-		|seed_num| {
-			this_seed = Random.seed(seed_num)
-			rand_generation = Random.step(this_seed, always_five)
-
-			rand_generation.value == 5
+	[0.U64, 17, 0x8000_0000_0000_0000, U64.highest].all(
+		|stream| {
+			base = Random.init({ seed: 42, algorithm: Philox, stream })
+			next = Random.init({ seed: 42, algorithm: Philox, stream: stream.plus_wrap(1) })
+			base != next and base.next_stream() == next
+				and Random.list(Random.u64, 7)(base).state.next_stream() == next
 		},
 	)
 }
 
-# Regression test for #66: seeding with a large value used to panic with an
-# integer addition overflow inside `seed_variant`.
+## Check short prefixes as well as the state identities above.
 expect {
-	this_seed = Random.seed(U32.highest)
-	rand_generation = Random.step(this_seed, Random.static(5))
+	s0 = Random.init({ seed: 42 })
+	s1 = Random.init({ seed: 42, stream: 1 })
+	s2 = s0.next_stream()
+	p0 = Random.init({ seed: 42, algorithm: Pcg })
+	p1 = Random.init({ seed: 42, algorithm: Pcg, stream: 1 })
+	p2 = p0.next_stream()
+	ph0 = Random.init({ seed: 42, algorithm: Philox })
+	ph1 = Random.init({ seed: 42, algorithm: Philox, stream: 1 })
+	ph2 = ph0.next_stream()
 
-	rand_generation.value == 5
+	v0 = Random.list(Random.u64, 4)(s0).value
+	v1 = Random.list(Random.u64, 4)(s1).value
+	v2 = Random.list(Random.u64, 4)(s2).value
+	pv0 = Random.list(Random.u32, 4)(p0).value
+	pv1 = Random.list(Random.u32, 4)(p1).value
+	pv2 = Random.list(Random.u32, 4)(p2).value
+	phv0 = Random.list(Random.u64, 4)(ph0).value
+	phv1 = Random.list(Random.u64, 4)(ph1).value
+	phv2 = Random.list(Random.u64, 4)(ph2).value
+
+	v0 != v1 and v0 != v2 and v1 != v2
+		and pv0 != pv1 and pv0 != pv2
+		and phv0 != phv1 and phv1 == phv2
 }
 
+## Record builder and Random.list agree in values and resulting state.
 expect {
-	doubled_int = Random.bounded_i32(-100, 100) |> Random.map(|i| i * 2)
-
-	test_passes_with_many_seeds(
-		|seed_num| {
-			this_seed = Random.seed(seed_num)
-			rand_generation = Random.step(this_seed, Random.bounded_i32(-100, 100))
-			doubled_rand_generation = Random.step(this_seed, doubled_int)
-			rand_int = rand_generation.value
-			doubled_rand_int = doubled_rand_generation.value
-
-			rand_int * 2 == doubled_rand_int
-		},
-	)
-}
-
-expect {
-	color_component_gen = Random.bounded_i32(0, 255)
-	rgb_generator = { r: color_component_gen, g: color_component_gen, b: color_component_gen }.Random
-
-	test_passes_with_many_seeds(
-		|seed_num| {
-			this_seed = Random.seed(seed_num)
-			{ value: color, .. } = Random.step(this_seed, rgb_generator)
-			{ r, g, b } = color
-
-			r >= 0 and r <= 255 and g >= 0 and g <= 255 and b >= 0 and b <= 255
-		},
-	)
-}
-
-# sanity check for non-bounded generators, checking for overflows/crashes etc
-expect {
-	unbounded_values = {
-		bool: Random.bool,
-		u8: Random.u8,
-		i8: Random.i8,
-		u16: Random.u16,
-		i16: Random.i16,
-		u32: Random.u32,
-		i32: Random.i32,
-		u64: Random.u64,
-		i64: Random.i64,
-	}.Random
-
-	test_seed = Random.seed(123)
-
-	_ = unbounded_values(test_seed)
-
-	True
-}
-
-# bounds tests with random bounds
-
-make_bounded_generator_test = |bound_generator, make_bounded_generator| {
-	|seed_num| {
-		var $state = Random.seed(seed_num)
-
-		{ value: bound_a, state: $state } = Random.step($state, bound_generator)
-		{ value: bound_b, state: $state } = Random.step($state, bound_generator)
-
-		generator = make_bounded_generator(bound_a, bound_b)
-
-		{ value, .. } = Random.step($state, generator)
-
-		(lo, hi) = sort(bound_a, bound_b)
-
-		value >= lo and value <= hi
-	}
-}
-
-expect {
-	test = make_bounded_generator_test(Random.u8, Random.bounded_u8)
-	test_passes_with_many_seeds(test)
-}
-
-expect {
-	test = make_bounded_generator_test(Random.u16, Random.bounded_u16)
-	test_passes_with_many_seeds(test)
-}
-
-expect {
-	test = make_bounded_generator_test(Random.u32, Random.bounded_u32)
-	test_passes_with_many_seeds(test)
-}
-
-expect {
-	test = make_bounded_generator_test(Random.u64, Random.bounded_u64)
-	test_passes_with_many_seeds(test)
-}
-
-expect {
-	test = make_bounded_generator_test(Random.i8, Random.bounded_i8)
-	test_passes_with_many_seeds(test)
-}
-
-expect {
-	test = make_bounded_generator_test(Random.i16, Random.bounded_i16)
-	test_passes_with_many_seeds(test)
-}
-
-expect {
-	test = make_bounded_generator_test(Random.i32, Random.bounded_i32)
-	test_passes_with_many_seeds(test)
-}
-
-expect {
-	test = make_bounded_generator_test(Random.i64, Random.bounded_i64)
-	test_passes_with_many_seeds(test)
-}
-
-# bounds tests with single number range
-
-expect {
-	u32_generator = Random.bounded_u32(42, 42)
-
-	test_passes_with_many_seeds(
-		|seed_num| {
-			actual = Random.step(Random.seed(seed_num), u32_generator).value
-			actual == 42
-		},
-	)
-}
-
-expect {
-	i32_generator = Random.bounded_i32(-7, -7)
-
-	test_passes_with_many_seeds(
-		|seed_num| {
-			actual = Random.step(Random.seed(seed_num), i32_generator).value
-			actual == -7
-		},
-	)
-}
-
-expect {
-	u32_generator = Random.bounded_u32(0, 0)
-
-	test_passes_with_many_seeds(
-		|seed_num| {
-			actual = Random.step(Random.seed(seed_num), u32_generator).value
-			actual == 0
-		},
-	)
-}
-
-# test large ranges to avoid overflow when calculating difference between min and max
-expect {
-	test_seed = Random.seed(6)
-	_ = Random.bounded_i32(I32.lowest, I32.highest - 1)(test_seed)
-	_ = Random.bounded_i32(I32.highest, I32.lowest)(test_seed)
-	_ = Random.bounded_u32(U32.lowest, U32.highest - 1)(test_seed)
-	_ = Random.bounded_u32(U32.highest, U32.lowest)(test_seed)
-	True
-}
-
-# test shuffle
-expect {
-	items = (0..<100).iter().collect()
-	expected_sum = items.sum()
-
-	test_passes_with_many_seeds(
-		|seed_num| {
-			this_seed = Random.seed(seed_num)
-			{ value: shuffled_items, .. } =
-				Random.shuffle(items)(this_seed)
-			actual_sum = shuffled_items.sum()
-
-			actual_sum == expected_sum
-		},
-	)
-}
-
-# record builder and `Random.list` agree
-expect {
-	initial_state = Random.seed(33)
-
-	record_generator = {
+	initial = Random.init({ seed: 33 })
+	record_gen = {
 		n1: Random.u32,
 		n2: Random.u32,
 		n3: Random.u32,
 		n4: Random.u32,
-		n5: Random.u32,
-		n6: Random.u32,
 	}.Random
 
-	record = record_generator(initial_state)
-	{ n1, n2, n3, n4, n5, n6 } = record.value
+	record = record_gen(initial)
+	{ n1, n2, n3, n4 } = record.value
+	listed = Random.list(Random.u32, 4)(initial)
 
-	list = Random.list(Random.u32, 6)(initial_state)
-
-	[n1, n2, n3, n4, n5, n6] == list.value and record.state == list.state
+	[n1, n2, n3, n4] == listed.value and record.state == listed.state
 }
 
-# Random.list same as multiple single value generators
+## Bounded integer generators respect bounds for all algorithms across many seeds.
 expect {
-	initial_state = Random.seed(5)
-
-	n1 = Random.u32(initial_state)
-	n2 = Random.u32(n1.state)
-
-	n_list_again = Random.list(Random.u32, 2)(initial_state)
-
-	n2.state == n_list_again.state
-}
-
-# "Known Answer Test" code ported from PCG C test from https://github.com/imneme/pcg-c
-# `test-low/check-base.c`
-pcg_c_known_answer_test_generator : Generator(Str)
-pcg_c_known_answer_test_generator = |state| {
-	u32_to_hex_str : U32 -> Str
-	u32_to_hex_str = |n| {
-		digits = [28.U8, 24, 20, 16, 12, 8, 4, 0].iter().map(
-			|shift| {
-				nibble = n.shr_zf_wrap(shift).bitwise_and(0xF).to_u8_wrap()
-				if nibble < 10 {
-					nibble + '0'
-				} else {
-					(nibble - 10) + 'a'
-				}
-			},
-		).collect()
-		"0x${Str.from_utf8_lossy(digits)}"
-	}
-
-	card_to_str : U32 -> Str
-	card_to_str = |n| {
-		ranks = ['A', '2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K']
-		suits = ['h', 'c', 'd', 's']
-
-		rank = (n // 4).to_u64()
-		suit = (n % 4).to_u64()
-
-		rank_char = match ranks.get(rank) {
-			Ok(char) => char
-			Err(OutOfBounds) => {
-				crash "rank out of bounds"
-			}
-		}
-		suit_char = match suits.get(suit) {
-			Ok(char) => char
-			Err(OutOfBounds) => {
-				crash "suit out of bounds"
-			}
-		}
-
-		Str.from_utf8_lossy([rank_char, suit_char])
-	}
-
-	deck_to_str : List(U32) -> Str
-	deck_to_str = |deck| {
-		groups = [
-			deck.sublist({ start: 0, len: 22 }),
-			deck.sublist({ start: 22, len: 22 }),
-			deck.sublist({ start: 44, len: 22 }),
-		]
-
-		lines = groups.map(
-			|group| {
-				group.map(|card| " ${card_to_str(card)}") |> Str.join_with("")
+	check_bounds = |algorithm|
+		test_many_seeds(
+			|s| {
+				st = Random.init({ seed: s, algorithm })
+				a = Random.step(st, Random.bounded_u8(1, 6)).value
+				b = Random.step(st, Random.bounded_i16(-300, 300)).value
+				c = Random.step(st, Random.bounded_u32(10, 20)).value
+				d = Random.step(st, Random.bounded_i64(-1000, 1000)).value
+				a >= 1 and a <= 6
+					and b >= -300 and b <= 300
+					and c >= 10 and c <= 20
+					and d >= -1000 and d <= 1000
 			},
 		)
 
-		lines |> Str.join_with("\n\t")
-	}
-
-	test_round_to_str : TestRound, U64 -> Str
-	test_round_to_str = |round, index| {
-		{ u32_list, u32_list_again, coins, rolls, cards } = round
-
-		u32_list_str = u32_list.map(u32_to_hex_str) |> Str.join_with(" ")
-		u32_list_again_str = u32_list_again.map(u32_to_hex_str) |> Str.join_with(" ")
-		coins_str = coins.map(|n| if (n == 0) 'T' else 'H') |> Str.from_utf8_lossy
-		rolls_str = rolls.map(U32.to_str) |> Str.join_with(" ")
-		cards_str = deck_to_str(cards)
-
-		# the missing space on the cards string is intentional to match
-		# janky formatting from the original PCG C test this was copied from
-		\\Round ${(index + 1).to_str()}:
-		\\  32bit: ${u32_list_str}
-		\\  Again: ${u32_list_again_str}
-		\\  Coins: ${coins_str}
-		\\  Rolls: ${rolls_str}
-		\\  Cards:${cards_str}
-	}
-
-	test_rounds =
-		Random.list(test_round_generator, 5)(state)
-
-	value =
-		test_rounds.value.map_with_index(test_round_to_str) |> Str.join_with("\n\n")
-
-	{ value, state: test_rounds.state }
+	check_bounds(Xoshiro) and check_bounds(Pcg) and check_bounds(Philox)
 }
 
-# only included for parity with PCG-C known answer tests
-shuffle_with_u32 : List(a) -> Generator(List(a))
-shuffle_with_u32 = |items| {
-	|var $state| {
-		if (items.len() < 2) return { value: items, state: $state }
+## Reversed integer bounds produce identical outputs and states.
+expect test_many_seeds(
+	|s| {
+		st = Random.init({ seed: s })
+		Random.step(st, Random.bounded_i32(-50, 50)) == Random.step(st, Random.bounded_i32(50, -50))
+	},
+)
 
-		var $items = items
-		for i in (1..<items.len()).iter_rev() {
-			{ value: choice_i, state: $state } =
-				Random.bounded_u32(0, i.to_u32_wrap())($state)
-			$items = match $items.swap(i, choice_i.to_u64()) {
-				Ok(l) => l
-				Err(OutOfBounds) => {
-					crash "error in `shuffle_with_u32`"
-				}
+## Full-range integer bounds never overflow for any algorithm.
+expect {
+	for algorithm in [Xoshiro, Pcg, Philox] {
+		st = Random.init({ seed: 6, algorithm })
+		_ = Random.bounded_u32(U32.lowest, U32.highest)(st)
+		_ = Random.bounded_i32(I32.lowest, I32.highest)(st)
+		_ = Random.bounded_u64(U64.lowest, U64.highest)(st)
+		_ = Random.bounded_i64(I64.lowest, I64.highest)(st)
+	}
+	True
+}
+
+## Reject invalid ranges when building a float generator, before consuming state.
+expect {
+	nonfinite32 = match Random.f32(F32.nan, 1.0) {
+		Err(NonFiniteBounds) => True
+		_ => False
+	}
+	nonfinite64 = match Random.f64(0.0, F64.infinity) {
+		Err(NonFiniteBounds) => True
+		_ => False
+	}
+	empty32 = match Random.f32(0.0, -0.0) {
+		Err(EmptyRange) => True
+		_ => False
+	}
+	empty64 = match Random.f64(2.0, 1.0) {
+		Err(EmptyRange) => True
+		_ => False
+	}
+	nonfinite32 and nonfinite64 and empty32 and empty64
+}
+
+## Float generators stay within [lo, hi) for all algorithms.
+expect {
+	gen32 = Random.f32(-0.1, 0.2)?
+	gen64 = Random.f64(-1000.0, 5000.0)?
+	check_floats = |algorithm|
+		test_many_seeds(
+			|s| {
+				st = Random.init({ seed: s, algorithm })
+				x32 = Random.step(st, gen32).value
+				x64 = Random.step(st, gen64).value
+				u = Random.step(st, Random.unit_open_f64).value
+				x32 >= -0.1 and x32 < 0.2 and x64 >= -1000.0 and x64 < 5000.0 and u > 0.0 and u < 1.0
+			},
+		)
+
+	check_floats(Xoshiro) and check_floats(Pcg) and check_floats(Philox)
+}
+
+## Shuffle preserves elements and permutes a 100-item list.
+expect {
+	items = (0..<100).iter().collect()
+	expected_sum = items.sum()
+
+	test_many_seeds(
+		|s| {
+			{ value: shuffled, .. } = Random.shuffle(items)(Random.init({ seed: s }))
+			shuffled.sum() == expected_sum and shuffled != items
+		},
+	)
+}
+
+## Both constructors report the first invalid weight at its zero-based index.
+expect {
+	first = match Random.choice_weighted((A, -1.0), [(B, F64.nan)]) {
+		Err(NegativeWeight(0)) => True
+		_ => False
+	}
+	later = match Random.choice_weighted_try([(A, F64.infinity), (B, 0.0), (C, F64.nan)]) {
+		Err(NaNWeight(2)) => True
+		_ => False
+	}
+	x = match Xoshiro.choice_weighted_try([(A, F64.nan)]) {
+		Err(NaNWeight(0)) => True
+		_ => False
+	}
+	p = match Pcg.choice_weighted((A, 0.0), [(B, -(F64.infinity))]) {
+		Err(NegativeWeight(1)) => True
+		_ => False
+	}
+	ph = match Philox.choice_weighted_try([(A, 0.0), (B, -1.0)]) {
+		Err(NegativeWeight(1)) => True
+		_ => False
+	}
+	first and later and x and p and ph
+}
+
+## choice, choice_try, choice_weighted, and choice_weighted_try handle empty lists, zero weights, and all-zero fallback.
+expect {
+	empty_try : Try(Random.Generator(U8), [ListWasEmpty])
+	empty_try = Random.choice_try([])
+	empty_weighted : Try(Random.Generator(U8), [ListWasEmpty, NegativeWeight(U64), NaNWeight(U64)])
+	empty_weighted = Random.choice_weighted_try([])
+
+	picked = Random.list(Random.choice(A, [B, C]), 100)(Random.init({ seed: 0 })).value |> Set.from_list
+	weighted = Random.list(Random.choice_weighted((A, 0.0), [(B, 1.0), (C, 1.0)])?, 100)(Random.init({ seed: 0 })).value |> Set.from_list
+	all_zero = Random.list(Random.choice_weighted((A, 0.0), [(B, 0.0)])?, 20)(Random.init({ seed: 0 })).value |> Set.from_list
+
+	empty_try.is_err()
+		and (
+			match empty_weighted {
+				Err(ListWasEmpty) => True
+				_ => False
 			}
+		)
+		and [A, B, C].all(|x| picked.contains(x))
+		and !(weighted.contains(A))
+		and weighted.contains(B)
+		and weighted.contains(C)
+		and all_zero.contains(A)
+		and all_zero.contains(B)
+}
+
+## A singleton consumes one u64 even when every weight is zero.
+expect {
+	var $ok = True
+	for algorithm in [Xoshiro, Pcg, Philox] {
+		initial = Random.init({ seed: 42, algorithm })
+		expected = { value: 99.U64, state: Random.u64(initial).state }
+		$ok = $ok and Random.step(initial, Random.choice(99.U64, [])) == expected
+		for w in [0.0, -0.0, 1.0, F64.infinity] {
+			item = (99.U64, w)
+			$ok = $ok and Random.step(initial, Random.choice_weighted(item, [])?) == expected
+				and Random.step(initial, Random.choice_weighted_try([item])?) == expected
 		}
-
-		{ value: $items, state: $state }
 	}
+	$ok
 }
 
-TestRound : {
-	u32_list : List(U32),
-	u32_list_again : List(U32),
-	coins : List(U32),
-	rolls : List(U32),
-	cards : List(U32),
-}
-
-test_round_generator : Generator(TestRound)
-test_round_generator = |var $state| {
-	{ value: u32_list, state: $state } =
-		Random.list(Random.u32, 6)($state)
-
-	$state = $state.rewind(6)
-
-	{ value: u32_list_again, state: $state } =
-		Random.list(Random.u32, 6)($state)
-
-	{ value: coins, state: $state } =
-		Random.list(Random.bounded_u32(0, 1), 65)($state)
-
-	{ value: rolls, state: $state } =
-		Random.list(Random.bounded_u32(1, 6), 33)($state)
-
-	random_deck = shuffle_with_u32((0.U32..<52).iter().collect())
-	{ value: cards, state: $state } =
-		random_deck($state)
-
-	{
-		value: { u32_list, u32_list_again, coins, rolls, cards },
-		state: $state,
-	}
-}
-
-# expected answers from PCG C `test-low/expected/check-oneseq-32-rxs-m-xs-32.out`
+## chain feeds the first generator's output into the next generator.
 expect {
-	state = Random.seed(42)
-
-	actual = pcg_c_known_answer_test_generator(state)
-
-	expected =
-		\\Round 1:
-		\\  32bit: 0x256b5357 0xa5efad32 0x170b7830 0x334a5b22 0x3de5c680 0x9b47b7b3
-		\\  Again: 0x256b5357 0xa5efad32 0x170b7830 0x334a5b22 0x3de5c680 0x9b47b7b3
-		\\  Coins: HTHTHTHHHTTHTTTTTTHHTTTHHTTTHHTTHHTHTTHHTHHTTTTTHTTTHHHHHHHHTTTTT
-		\\  Rolls: 5 5 5 1 5 6 5 1 3 4 5 3 4 5 4 5 2 5 6 4 5 4 4 5 5 6 4 3 6 3 5 4 5
-		\\  Cards: 3c 5c Kc 6s Qh 7s Jh 4d 3s 5d 9h Th Qs 7h 4c 7c Qd 2d 3h 5h 2h 6c
-		\\	 6d Js Jd 9d 8s 9s 9c Qc Kh 8d 8c 2s Tc 4s Ac 2c Jc Ks As Ah 6h Ad
-		\\	 Ts 7d 3d 8h 5s Kd 4h Td
-		\\
-		\\Round 2:
-		\\  32bit: 0xd3ea68f3 0x004a141a 0x08de95da 0xe6f4f6ad 0x1023b258 0x0fdabaa1
-		\\  Again: 0xd3ea68f3 0x004a141a 0x08de95da 0xe6f4f6ad 0x1023b258 0x0fdabaa1
-		\\  Coins: HTHHTTHHHTTHTTTHTTTHHTHHHHHHHHTHTTHHHHTTTHTTHHHHTTTHHTTHHTTTHHTTH
-		\\  Rolls: 2 3 6 1 6 4 2 2 3 1 6 4 3 6 1 2 4 6 4 5 2 2 2 5 1 3 6 2 3 2 2 5 3
-		\\  Cards: 6c Kc 5d Ac Tc 3c 7h Qh 7c 2c Kd 8c 2h Qs Qc 2s 6s Ts Jc 4h Ah 5c
-		\\	 Qd 8d 4d Th 3d 7s 5s Jd 4c 9h 8h 6d 9c 9s 3s Td Js Kh 9d As 6h 3h
-		\\	 2d Ks 4s 7d Jh Ad 5h 8s
-		\\
-		\\Round 3:
-		\\  32bit: 0x6a106195 0xe06d41b2 0xbfd78624 0xe0ef944f 0x57571028 0x10aae72d
-		\\  Again: 0x6a106195 0xe06d41b2 0xbfd78624 0xe0ef944f 0x57571028 0x10aae72d
-		\\  Coins: HHTTHHTHTTTHHTHTHTHHHTTHHHTTHTTHTTHTTHTTHHTTTHHHTHTHTHHHHTHHTHTHH
-		\\  Rolls: 4 6 1 3 1 6 6 1 4 5 1 5 5 6 2 4 6 5 2 5 4 6 4 3 5 2 3 6 6 3 1 2 5
-		\\  Cards: 4d Jc 6d 2s 8c 7d Th 6h 5s 3c 3d Qd Ad 4h 2c 7s Tc 4s 3s Td 6s 9c
-		\\	 2d 7c 8d 8h Jh Ts 4c 2h 5c 5h Ac 8s Qs Kh Kc 6c Qc 9h 9s 5d Kd Js
-		\\	 Qh 3h 7h Ah As Jd 9d Ks
-		\\
-		\\Round 4:
-		\\  32bit: 0xdde49a52 0x79306ca7 0x2bb1673c 0xfde1d6ff 0x0b261fe8 0xe866fced
-		\\  Again: 0xdde49a52 0x79306ca7 0x2bb1673c 0xfde1d6ff 0x0b261fe8 0xe866fced
-		\\  Coins: HHHHTTTTTTTTHTHTHHTTTHHTHTHHHHHTTTTTTTHTTHTTHTTHHHHHHTHTHTHTHHTTT
-		\\  Rolls: 4 1 4 1 2 6 5 5 5 5 1 3 6 4 5 4 6 1 1 5 5 3 6 1 4 1 6 5 1 4 6 3 2
-		\\  Cards: Td 7d 3h 2c 5s 6d Ac 8s Kc 5c 4s Qd 2s Kd As 6c 2d Kh 9c 3d 5d 3s
-		\\	 Jd 8c 7s 4d 4h Qc 5h Js 7c 9s Ts Qh Ks 6s Th 8d 3c Tc 8h 9h Ad Jh
-		\\	 Jc 9d 7h 2h Ah 6h 4c Qs
-		\\
-		\\Round 5:
-		\\  32bit: 0x4253371d 0xcc6b3679 0xb8d7cd7d 0x9e7e0310 0xb1ee5e37 0x6cbff1d2
-		\\  Again: 0x4253371d 0xcc6b3679 0xb8d7cd7d 0x9e7e0310 0xb1ee5e37 0x6cbff1d2
-		\\  Coins: HHHTHHHTTHTTHTHHTHHTTHTTTHHTHHTTHHHTHHTTHTHHTTTTHTTHHHTTHHTHTTHTH
-		\\  Rolls: 2 2 3 2 1 4 4 1 2 4 6 3 2 5 5 4 1 2 2 2 3 3 2 2 6 4 6 4 5 4 2 4 5
-		\\  Cards: Kh 4d 8d 5h 4c 8s 3s Qc Js Td Jc 6c 5d 8h 9s 3h Kc Ac Tc 8c 6s 7h
-		\\	 Jd 7c Ad Qd Jh 9d As 2c 6d 4h Kd 4s Qs 7s Qh 9h 3d 6h Ts Ks 7d 5c
-		\\	 5s 9c 3c 2s 2h 2d Th Ah
-
-	actual.value == expected
+	gen = Random.chain(Random.static(3), |count| Random.list(Random.static(4), count))
+	gen(Random.init({ seed: 0 })).value == [4, 4, 4]
 }
 
-# expected answers from PCG C `test-low/expected/check-setseq-32-rxs-m-xs-32.out`
+## from_xoshiro, from_pcg, and from_philox match direct Advanced state outputs.
 expect {
-	state = Random.seed_variant(42, 54)
-
-	actual = pcg_c_known_answer_test_generator(state)
-
-	expected =
-		\\Round 1:
-		\\  32bit: 0xf84b622d 0xdc1e5bb4 0x74fb8ac1 0xb3bbf8de 0x9cf62074 0x2d2f5e33
-		\\  Again: 0xf84b622d 0xdc1e5bb4 0x74fb8ac1 0xb3bbf8de 0x9cf62074 0x2d2f5e33
-		\\  Coins: HTHHHHTTTTTHHHHHTTTTTHHTTTHTTHTHTTHTTTTTHTTTHHTHTTHTTHTTTTHTTHHHT
-		\\  Rolls: 6 1 5 3 2 4 4 6 5 1 1 5 4 2 6 4 6 5 1 6 5 2 5 4 6 2 6 3 5 1 6 4 3
-		\\  Cards: Kd 8h Td 9d As 4h 7s 5s 2s Js Qd 5h Ac 3d 8d 2d 3h 8s 7h Th 4d 9s
-		\\	 Qc 3s Kc 6d 7c 9h 4c 8c Kh Jh Jc 4s 3c Ah Tc 6s 9c 7d 5c Ks 6c Qs
-		\\	 Ad 6h Ts Jd 2h 2c 5d Qh
-		\\
-		\\Round 2:
-		\\  32bit: 0xd6fdef4c 0xb793e894 0x62d8db75 0x51c7462c 0x9bbee1c9 0x9c609fb5
-		\\  Again: 0xd6fdef4c 0xb793e894 0x62d8db75 0x51c7462c 0x9bbee1c9 0x9c609fb5
-		\\  Coins: TTTHTHTTTHTTHTTHHTTTHHTHTHTHTTTTHTTHHTHTHHHHHTHHHHTHHTTTHHHTHHHTT
-		\\  Rolls: 1 6 3 5 2 6 4 1 3 6 2 3 1 1 2 3 2 5 6 2 2 1 6 6 3 3 1 1 1 6 6 2 4
-		\\  Cards: 6c Qd 9s 3d 7c 7h Ts 2c 3h Kd 2s Td 6h 8d Jh 2d 2h Ah 5h Th 5c 9c
-		\\	 8s Kh As Kc 5s 6d Js Jd 4h 7d 5d Tc 8c Jc 6s 4s 9d 3c 4c Ac Qh Qs
-		\\	 7s 4d 9h Ad Ks 8h 3s Qc
-		\\
-		\\Round 3:
-		\\  32bit: 0x7e849685 0x0a1a7a41 0xcf53a482 0xcbc007c5 0x60e65898 0x9179fbd7
-		\\  Again: 0x7e849685 0x0a1a7a41 0xcf53a482 0xcbc007c5 0x60e65898 0x9179fbd7
-		\\  Coins: THHHHHHTTHHTHHTHHTHHTTHTHTTHHHTTHHHHHTHTHTHTTHTHTTHTHTHHTHTTHTTTH
-		\\  Rolls: 6 1 4 4 3 4 6 3 2 5 3 5 2 2 6 6 3 4 6 4 6 1 3 2 2 3 2 2 3 6 2 1 4
-		\\  Cards: Jd 8d 6c Jc 2s 9h 4d Kd 5d Qc Ts 8c 5s 3h 5h Ks 6d 4s 7c 5c Kc Js
-		\\	 6s Kh Qs 7d 2c Ah 9d 3c 4c 4h 7h 9c 3s 3d As Tc Ac Ad 8s 8h Th Jh
-		\\	 2d 6h Qd Qh 9s 7s 2h Td
-		\\
-		\\Round 4:
-		\\  32bit: 0xcc53664c 0xe23c4863 0xa79bb6df 0x96f9b755 0x13a38786 0x34a8f727
-		\\  Again: 0xcc53664c 0xe23c4863 0xa79bb6df 0x96f9b755 0x13a38786 0x34a8f727
-		\\  Coins: TTTTHTHHTHHTTTHTHTHHHHTHHTTHHHHHHHTHTHHHTHTTTHTTHHHHHTHTTTHHHTHTT
-		\\  Rolls: 4 1 5 6 2 3 1 5 4 2 4 4 5 2 1 5 2 6 6 5 2 6 2 1 2 5 3 1 4 6 5 3 3
-		\\  Cards: Ad 9h 9d 5c 5d 5s 2s Ac Qs 4c 8s 6d Qh Kd 9c Ts 3d 4d Td 6h 4s 2h
-		\\	 Jd 8h 7h Qd Ks Tc 7c 6s 8d As Kh Th Jh 3c 9s Kc Jc 3s 2c 8c 2d Js
-		\\	 4h Ah 3h 5h 7d Qc 7s 6c
-		\\
-		\\Round 5:
-		\\  32bit: 0x34c5b8b1 0x818c3828 0x23842fe4 0xd64649b8 0x5d1b76c9 0x18819107
-		\\  Again: 0x34c5b8b1 0x818c3828 0x23842fe4 0xd64649b8 0x5d1b76c9 0x18819107
-		\\  Coins: TTHHTHTTTHTHTTTTTHHTHTHTTTHHTTHTHTHHHHTTTHTTTTTTHHHTHTTTTHHTHTTTT
-		\\  Rolls: 5 6 1 1 5 3 1 6 4 5 3 1 2 4 1 3 5 1 1 5 2 3 2 4 1 1 3 2 3 1 2 4 2
-		\\  Cards: 3h 5h 7s 4h 3c 8h 2h Qc 8c 4d 6s 5d Jh Ad 6c 4c 7h Js 7d 6d 8s 9d
-		\\	 2d Qs 3s Ts 2c 2s Ac 8d Th Kd 5s Kc 9c 7c 3d Td Jc As Tc Ks Qh Qd
-		\\	 6h 9h 4s Jd 5c Ah 9s Kh
-
-	actual.value == expected
+	x = Xoshiro.seed(7).jump()
+	p = Pcg.seed(7).fast_forward(5)
+	ph = Philox.seed(7).seek(9)
+	Random.step(Random.from_xoshiro(x), Random.u64).value == Xoshiro.step(x, Xoshiro.u64).value
+		and Random.step(Random.from_pcg(p), Random.u32).value == Pcg.step(p, Pcg.u32).value
+		and Random.step(Random.from_philox(ph), Random.u64).value == Philox.step(ph, Philox.u64).value
 }
 
-# step forward odd
+## Baseline non-uniform distribution constructors work through Random with defaulted props.
 expect {
-	initial_state = Random.seed(42)
-	n = Random.u32(initial_state)
+	state = Random.init({ seed: 42 })
+	norm_gen = Random.normal({ mean: 10.0, std_dev: 2.0 })?
+	trunc_norm = Random.normal({ bounds: Between({ lo: -1.0, hi: 1.0 }) })?
+	exp_gen = Random.exponential({})?
+	tri_gen = Random.triangular({})?
+	gam_gen = Random.gamma({ shape: 2.0 })?
+	bet_gen = Random.beta({ alpha: 2.0, beta: 5.0 })?
+	pois_gen = Random.poisson({ lambda: 4.5, min: 1 })?
+	bin_gen = Random.binomial({ trials: 10, probability: 0.3 })?
+	bern_gen = Random.bernoulli(0.5)?
+	geom_gen = Random.geometric(0.25)?
+	mix_gen = Random.weighted({ weight: 1.0, generator: Random.static(1.U64) }, [{ weight: 3.0, generator: Random.static(2.U64) }])?
 
-	actual = initial_state.fast_forward(1)
-	expected = n.state
+	nv = Random.step(state, norm_gen).value
+	tv = Random.step(state, trunc_norm).value
+	ev = Random.step(state, exp_gen).value
+	trv = Random.step(state, tri_gen).value
+	gv = Random.step(state, gam_gen).value
+	bv = Random.step(state, bet_gen).value
+	poiv = Random.step(state, pois_gen).value
+	binv = Random.step(state, bin_gen).value
+	_ = Random.step(state, bern_gen).value
+	_ = Random.step(state, geom_gen).value
+	mv = Random.step(state, mix_gen).value
 
-	actual == expected
+	nv.is_finite()
+		and tv >= -1.0 and tv <= 1.0
+		and ev >= 0.0 and ev.is_finite()
+		and trv >= 0.0 and trv <= 1.0
+		and gv >= 0.0 and gv.is_finite()
+		and bv >= 0.0 and bv <= 1.0
+		and poiv >= 1
+		and binv <= 10
+		and (mv == 1 or mv == 2)
 }
 
-# step backward small amount same as forward large amount
+## Front-door generators match Advanced.{Xoshiro, Pcg, Philox} bit for bit.
 expect {
-	initial_state = Random.seed(42)
+	rx = Random.init({ seed: 42 })
+	ax = Xoshiro.seed(42)
+	rp = Random.init({ seed: 42, algorithm: Pcg })
+	ap = Pcg.seed(42)
+	rph = Random.init({ seed: 42, algorithm: Philox })
+	aph = Philox.seed(42)
 
-	initial_state.rewind(1) == initial_state.fast_forward(U32.highest)
+	items = [10.U64, 20, 30, 40, 50]
+	weights = [(1.U64, 0.0), (2, 1.5), (3, 0.0), (4, 3.25), (5, 0.25)]
+	all_pos_weights = [(1.U64, 2.0), (2, 1.5), (3, 4.0), (4, 3.25)]
+	singleton = (99.U64, 0.0)
+	zero_weight = Random.choice_weighted(singleton, [])?
+
+	x_ok =
+		Random.list(Random.u8, 8)(rx).value == Xoshiro.list(Xoshiro.u8, 8)(ax).value
+			and Random.list(Random.i8, 8)(rx).value == Xoshiro.list(Xoshiro.i8, 8)(ax).value
+			and Random.list(Random.u16, 8)(rx).value == Xoshiro.list(Xoshiro.u16, 8)(ax).value
+			and Random.list(Random.i16, 8)(rx).value == Xoshiro.list(Xoshiro.i16, 8)(ax).value
+			and Random.list(Random.i32, 8)(rx).value == Xoshiro.list(Xoshiro.i32, 8)(ax).value
+			and Random.list(Random.i64, 8)(rx).value == Xoshiro.list(Xoshiro.i64, 8)(ax).value
+			and Random.list(Random.bounded_u8(1, 6), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_u8(1, 6), 16)(ax).value
+			and Random.list(Random.bounded_i8(-10, 10), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_i8(-10, 10), 16)(ax).value
+			and Random.list(Random.bounded_u16(10, 1000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_u16(10, 1000), 16)(ax).value
+			and Random.list(Random.bounded_i16(-500, 500), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_i16(-500, 500), 16)(ax).value
+			and Random.list(Random.bounded_u32(1, 100_000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_u32(1, 100_000), 16)(ax).value
+			and Random.list(Random.bounded_i32(-50_000, 50_000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_i32(-50_000, 50_000), 16)(ax).value
+			and Random.list(Random.bounded_u64(1, 1000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_u64(1, 1000), 16)(ax).value
+			and Random.list(Random.bounded_i64(-1000, 1000), 16)(rx).value == Xoshiro.list(Xoshiro.bounded_i64(-1000, 1000), 16)(ax).value
+			and Random.list(Random.unit_open_f64, 8)(rx).value == Xoshiro.list(Xoshiro.unit_open_f64, 8)(ax).value
+			and Random.shuffle(items)(rx).value == Xoshiro.shuffle(items)(ax).value
+			and Random.list(Random.choice(0.U64, items), 16)(rx).value == Xoshiro.list(Xoshiro.choice(0.U64, items), 16)(ax).value
+			and Random.step(rx, Random.choice(99.U64, [])).state == Random.from_xoshiro(Xoshiro.step(ax, Xoshiro.choice(99.U64, [])).state)
+			and Random.step(rx, zero_weight).state == Random.from_xoshiro(Xoshiro.step(ax, Xoshiro.choice_weighted(singleton, [])?).state)
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 0.5), weights)?, 16)(ax).value
+			and Random.list(Random.choice_weighted((0.U64, 1.0), all_pos_weights)?, 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 1.0), all_pos_weights)?, 16)(ax).value
+
+	p_ok =
+		Random.list(Random.bounded_u8(1, 6), 16)(rp).value == Pcg.list(Pcg.bounded_u8(1, 6), 16)(ap).value
+			and Random.list(Random.bounded_i8(-10, 10), 16)(rp).value == Pcg.list(Pcg.bounded_i8(-10, 10), 16)(ap).value
+			and Random.list(Random.bounded_u16(10, 1000), 16)(rp).value == Pcg.list(Pcg.bounded_u16(10, 1000), 16)(ap).value
+			and Random.list(Random.bounded_i16(-500, 500), 16)(rp).value == Pcg.list(Pcg.bounded_i16(-500, 500), 16)(ap).value
+			and Random.list(Random.bounded_u32(1, 100_000), 16)(rp).value == Pcg.list(Pcg.bounded_u32(1, 100_000), 16)(ap).value
+			and Random.list(Random.bounded_i32(-50_000, 50_000), 16)(rp).value == Pcg.list(Pcg.bounded_i32(-50_000, 50_000), 16)(ap).value
+			and Random.list(Random.bounded_u64(1, 1000), 16)(rp).value == Pcg.list(Pcg.bounded_u64(1, 1000), 16)(ap).value
+			and Random.list(Random.bounded_i64(-1000, 1000), 16)(rp).value == Pcg.list(Pcg.bounded_i64(-1000, 1000), 16)(ap).value
+			and Random.list(Random.unit_open_f64, 8)(rp).value == Pcg.list(Pcg.unit_open_f64, 8)(ap).value
+			and Random.shuffle(items)(rp).value == Pcg.shuffle(items)(ap).value
+			and Random.list(Random.choice(0.U64, items), 16)(rp).value == Pcg.list(Pcg.choice(0.U64, items), 16)(ap).value
+			and Random.step(rp, Random.choice(99.U64, [])).state == Random.from_pcg(Pcg.step(ap, Pcg.choice(99.U64, [])).state)
+			and Random.step(rp, zero_weight).state == Random.from_pcg(Pcg.step(ap, Pcg.choice_weighted(singleton, [])?).state)
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rp).value == Pcg.list(Pcg.choice_weighted((0.U64, 0.5), weights)?, 16)(ap).value
+
+	ph_ok =
+		Random.list(Random.bounded_u8(1, 6), 16)(rph).value == Philox.list(Philox.bounded_u8(1, 6), 16)(aph).value
+			and Random.list(Random.bounded_i8(-10, 10), 16)(rph).value == Philox.list(Philox.bounded_i8(-10, 10), 16)(aph).value
+			and Random.list(Random.bounded_u16(10, 1000), 16)(rph).value == Philox.list(Philox.bounded_u16(10, 1000), 16)(aph).value
+			and Random.list(Random.bounded_i16(-500, 500), 16)(rph).value == Philox.list(Philox.bounded_i16(-500, 500), 16)(aph).value
+			and Random.list(Random.bounded_u32(1, 100_000), 16)(rph).value == Philox.list(Philox.bounded_u32(1, 100_000), 16)(aph).value
+			and Random.list(Random.bounded_i32(-50_000, 50_000), 16)(rph).value == Philox.list(Philox.bounded_i32(-50_000, 50_000), 16)(aph).value
+			and Random.list(Random.bounded_u64(1, 1000), 16)(rph).value == Philox.list(Philox.bounded_u64(1, 1000), 16)(aph).value
+			and Random.list(Random.bounded_i64(-1000, 1000), 16)(rph).value == Philox.list(Philox.bounded_i64(-1000, 1000), 16)(aph).value
+			and Random.list(Random.unit_open_f64, 8)(rph).value == Philox.list(Philox.unit_open_f64, 8)(aph).value
+			and Random.shuffle(items)(rph).value == Philox.shuffle(items)(aph).value
+			and Random.list(Random.choice(0.U64, items), 16)(rph).value == Philox.list(Philox.choice(0.U64, items), 16)(aph).value
+			and Random.step(rph, Random.choice(99.U64, [])).state == Random.from_philox(Philox.step(aph, Philox.choice(99.U64, [])).state)
+			and Random.step(rph, zero_weight).state == Random.from_philox(Philox.step(aph, Philox.choice_weighted(singleton, [])?).state)
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rph).value == Philox.list(Philox.choice_weighted((0.U64, 0.5), weights)?, 16)(aph).value
+
+	x_ok and p_ok and ph_ok
 }
-
-# repeat after backwards step
-expect {
-	initial_state = Random.seed(11)
-
-	n1 = Random.u32(initial_state)
-	n2 = Random.u32(n1.state.rewind(1))
-
-	n1 == n2
-}
-
-expect {
-	var $state = Random.seed(11)
-
-	{ value: n1, state: $state } = Random.u32($state)
-	$state = $state.rewind(1)
-	{ value: n2, state: $state } = Random.u32($state)
-
-	n1 == n2
-}
-
-# step backward even delta
-expect {
-	initial_state = Random.seed(1000)
-
-	nums = Random.list(Random.u32, 2)(initial_state)
-
-	nums_again = Random.list(Random.u32, 2)(nums.state.rewind(2))
-
-	nums == nums_again
-}
-
-# step forward even delta
-expect {
-	initial_state = Random.seed(1000)
-
-	nums = Random.list(Random.u32, 2)(initial_state)
-
-	nums.state == initial_state.fast_forward(2)
-}
-
-# step forward with odd delta
-expect {
-	initial_state = Random.seed(1000)
-
-	nums = Random.list(Random.u32, 3)(initial_state)
-
-	nums.state == initial_state.fast_forward(3)
-}
-
-expect {
-	state = Random.seed(0)
-
-	same_state = state
-		.fast_forward(1)
-		.fast_forward(1)
-		.fast_forward(2)
-		.rewind(4)
-
-	same_state == state
-}
-
-expect {
-	test_passes_with_many_seeds(
-		|s| {
-			lo = -1000
-			hi = -999
-			{ value, .. } = Random.step(Random.seed(s), Random.f32(lo, hi))
-			value >= lo and value < hi
-		},
-	)
-}
-
-expect {
-	test_passes_with_many_seeds(
-		|s| {
-			lo = 1000
-			hi = 1001
-			{ value, .. } = Random.step(Random.seed(s), Random.f32(lo, hi))
-			value >= lo and value < hi
-		},
-	)
-}
-
-expect {
-	test_passes_with_many_seeds(
-		|s| {
-			lo = -1000
-			hi = 5000
-			{ value, .. } = Random.step(Random.seed(s), Random.f32(lo, hi))
-			value >= lo and value < hi
-		},
-	)
-}
-
-expect {
-	test_passes_with_many_seeds(
-		|s| {
-			lo = -0.1
-			hi = 0.2
-			{ value, .. } = Random.step(Random.seed(s), Random.f32(lo, hi))
-			value >= lo and value < hi
-		},
-	)
-}
-
-expect {
-	test_passes_with_many_seeds(
-		|s| {
-			lo = -1000
-			hi = -999
-			{ value, .. } = Random.step(Random.seed(s), Random.f64(lo, hi))
-			value >= lo and value < hi
-		},
-	)
-}
-
-expect {
-	test_passes_with_many_seeds(
-		|s| {
-			lo = 1000
-			hi = 1001
-			{ value, .. } = Random.step(Random.seed(s), Random.f64(lo, hi))
-			value >= lo and value < hi
-		},
-	)
-}
-
-expect {
-	test_passes_with_many_seeds(
-		|s| {
-			lo = -1000
-			hi = 5000
-			{ value, .. } = Random.step(Random.seed(s), Random.f64(lo, hi))
-			value >= lo and value < hi
-		},
-	)
-}
-
-expect {
-	test_passes_with_many_seeds(
-		|s| {
-			lo = -0.1
-			hi = 0.2
-			{ value, .. } = Random.step(Random.seed(s), Random.f32(lo, hi))
-			value >= lo and value < hi
-		},
-	)
-}
-
-# Random.choice all choices eventually encountered
-expect {
-	choice_generator = Random.choice(A, [B, C])
-	var $state = Random.seed(0)
-	var $encountered_choices = Set.empty()
-	for _ in 0..<100 {
-		{ value: choice, state: $state } = choice_generator($state)
-		$encountered_choices = $encountered_choices.insert(choice)
-	}
-
-	[A, B, C].all(|choice| $encountered_choices.contains(choice))
-}
-
-# Random.choice_try all choices eventually encountered
-expect {
-	choice_generator = Random.choice_try([A, B, C])?
-	var $state = Random.seed(0)
-	var $encountered_choices = Set.empty()
-	for _ in 0..<100 {
-		{ value: choice, state: $state } = choice_generator($state)
-		$encountered_choices = $encountered_choices.insert(choice)
-	}
-
-	[A, B, C].all(|choice| $encountered_choices.contains(choice))
-}
-
-# Random.choice_weighted with very unlikely choice
-# Not a fool-proof test but if it fails you should probably go buy a lottery ticket
-expect {
-	choice_generator = Random.choice_weighted((A, 0.0000000001), [(B, 1000000000), (C, 1000000000)])
-	var $state = Random.seed(0)
-	var $encountered_choices = Set.empty()
-	for _ in 0..<100 {
-		{ value: choice, state: $state } = choice_generator($state)
-		$encountered_choices = $encountered_choices.insert(choice)
-	}
-
-	$encountered_choices.contains(A) == False and
-		$encountered_choices.contains(B) and
-			$encountered_choices.contains(C)
-}
-
-# Random.choice_weighted with even weights
-expect {
-	choice_generator = Random.choice_weighted((A, 1), [(B, 1), (C, 1)])
-	var $state = Random.seed(0)
-	var $encountered_choices = Set.empty()
-	for _ in 0..<100 {
-		{ value: choice, state: $state } = choice_generator($state)
-		$encountered_choices = $encountered_choices.insert(choice)
-	}
-
-	[A, B, C].all(|choice| $encountered_choices.contains(choice))
-}
-
-# Random.choice_weighted_try with even weights
-expect {
-	choice_generator = Random.choice_weighted_try([(A, 1), (B, 1), (C, 1)])?
-	var $state = Random.seed(0)
-	var $encountered_choices = Set.empty()
-	for _ in 0..<100 {
-		{ value: choice, state: $state } = choice_generator($state)
-		$encountered_choices = $encountered_choices.insert(choice)
-	}
-
-	[A, B, C].all(|choice| $encountered_choices.contains(choice))
-}
-
-expect {
-	state = Random.seed(0)
-	generator = Random.chain(
-		Random.static(3),
-		|count| {
-			Random.list(Random.static(4), count)
-		},
-	)
-
-	{ value, .. } = generator(state)
-	value == [4, 4, 4]
-}
-
-expect step_down_f32(0.0) == F32.from_bits(0x8000_0000)
-expect step_down_f32(F32.infinity) == F32.highest
-expect step_down_f32(-(F32.infinity)) == -(F32.infinity)
-expect step_down_f32(F32.lowest) == -(F32.infinity)
-expect step_down_f32(F32.nan).is_nan()
-expect step_down_f32(1.0) < 1.0
-expect step_down_f32(-1.0) < -1.0
-
-expect step_down_f64(0.0) == F64.from_bits(0x8000_0000_0000_0000)
-expect step_down_f64(F64.infinity) == F64.highest
-expect step_down_f64(-(F64.infinity)) == -(F64.infinity)
-expect step_down_f64(F64.lowest) == -(F64.infinity)
-expect step_down_f64(F64.nan).is_nan()
-expect step_down_f64(1.0) < 1.0
-expect step_down_f64(-1.0) < -1.0

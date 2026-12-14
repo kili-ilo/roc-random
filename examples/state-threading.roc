@@ -1,6 +1,6 @@
 app [main!] {
-	rand: "https://github.com/kili-ilo/roc-random/releases/download/0.9.3/HoULZB8QzktiNPYSe9myzy9JQzm1nMbjDPVWoA63QpVf.tar.zst",
-	roc: "0.1.0-RC1",
+	rand: "../package/main.roc",
+	roc: "0.1.0",
 }
 
 import rand.Random
@@ -11,9 +11,9 @@ Turn : {
 	critical_roll : U8,
 }
 
-turn_from_seed : U32 -> Turn
+turn_from_seed : U64 -> Turn
 turn_from_seed = |seed_num| {
-	attack = Random.step(Random.seed(seed_num), Random.bounded_u32(6, 12))
+	attack = Random.step(Random.init({ seed: seed_num }), Random.bounded_u32(6, 12))
 	block = Random.next(attack, Random.bounded_u32(0, 5))
 	critical_roll = Random.next(block, Random.bounded_u8(1, 20))
 
@@ -33,5 +33,5 @@ main! = |_args| {
 
 expect {
 	turn = turn_from_seed(123)
-	turn == { attack: 12, block: 1, critical_roll: 14 }
+	turn == { attack: 10, block: 5, critical_roll: 14 }
 }

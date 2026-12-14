@@ -1,6 +1,6 @@
 app [main!] {
-	rand: "https://github.com/kili-ilo/roc-random/releases/download/0.9.3/HoULZB8QzktiNPYSe9myzy9JQzm1nMbjDPVWoA63QpVf.tar.zst",
-	roc: "0.1.0-RC1",
+	rand: "../package/main.roc",
+	roc: "0.1.0",
 }
 
 import rand.Random
@@ -8,7 +8,7 @@ import rand.Random
 # Print a list of 10 random numbers in the range 25-75 inclusive.
 main! = |_args| {
 	numbers_generator = Random.list(Random.bounded_u32(25, 75), 10)
-	{ value: random_numbers, .. } = Random.step(Random.seed(1234), numbers_generator)
+	{ value: random_numbers, .. } = Random.step(Random.init({ seed: 1234 }), numbers_generator)
 
 	for number in random_numbers {
 		echo!("${U32.to_str(number)}\n")
@@ -18,7 +18,7 @@ main! = |_args| {
 
 expect {
 	numbers_generator = Random.list(Random.bounded_u32(25, 75), 10)
-	{ value: random_numbers, .. } = Random.step(Random.seed(1234), numbers_generator)
+	{ value: random_numbers, .. } = Random.step(Random.init({ seed: 1234 }), numbers_generator)
 
-	random_numbers == [59, 62, 67, 63, 41, 52, 44, 72, 42, 48]
+	random_numbers == [63, 46, 73, 25, 61, 43, 38, 71, 71, 29]
 }

@@ -1,6 +1,6 @@
 app [main!] {
-	rand: "https://github.com/kili-ilo/roc-random/releases/download/0.9.3/HoULZB8QzktiNPYSe9myzy9JQzm1nMbjDPVWoA63QpVf.tar.zst",
-	roc: "0.1.0-RC1",
+	rand: "../package/main.roc",
+	roc: "0.1.0",
 }
 
 import rand.Random
@@ -8,11 +8,11 @@ import rand.Random
 roll_count : U64
 roll_count = 5
 
-rolls_from_seed : U32 -> List(U8)
+rolls_from_seed : U64 -> List(U8)
 rolls_from_seed = |seed_num| {
 	dice = Random.list(Random.bounded_u8(1, 6), roll_count)
 
-	Random.step(Random.seed(seed_num), dice).value
+	Random.step(Random.init({ seed: seed_num }), dice).value
 }
 
 total : List(U8) -> U32
@@ -34,5 +34,5 @@ main! = |_args| {
 expect {
 	rolls = rolls_from_seed(2026)
 
-	rolls == [4, 4, 5, 5, 2] and total(rolls) == 20
+	rolls == [3, 4, 5, 6, 1] and total(rolls) == 19
 }

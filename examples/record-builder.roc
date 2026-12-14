@@ -1,6 +1,6 @@
 app [main!] {
-	rand: "https://github.com/kili-ilo/roc-random/releases/download/0.9.3/HoULZB8QzktiNPYSe9myzy9JQzm1nMbjDPVWoA63QpVf.tar.zst",
-	roc: "0.1.0-RC1",
+	rand: "../package/main.roc",
+	roc: "0.1.0",
 }
 
 import rand.Random
@@ -27,9 +27,9 @@ character_generator = |name| {
 	}.Random
 }
 
-character_from_seed : Str, U32 -> Character
+character_from_seed : Str, U64 -> Character
 character_from_seed = |name, seed_num|
-	Random.step(Random.seed(seed_num), character_generator(name)).value
+	Random.step(Random.init({ seed: seed_num }), character_generator(name)).value
 
 main! = |_args| {
 	character = character_from_seed("Ada", 9001)
@@ -40,5 +40,5 @@ main! = |_args| {
 
 expect {
 	character = character_from_seed("Ada", 9001)
-	character == { name: "Ada", strength: 12, agility: 6, hit_points: 16, lucky: False }
+	character == { name: "Ada", strength: 2, agility: 8, hit_points: 14, lucky: False }
 }

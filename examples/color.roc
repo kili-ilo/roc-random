@@ -1,13 +1,13 @@
 app [main!] {
-	rand: "https://github.com/kili-ilo/roc-random/releases/download/0.9.3/HoULZB8QzktiNPYSe9myzy9JQzm1nMbjDPVWoA63QpVf.tar.zst",
-	roc: "0.1.0-RC1",
+	rand: "../package/main.roc",
+	roc: "0.1.0",
 }
 
 import rand.Random
 
 Color : { red : U8, green : U8, blue : U8, alpha : U8 }
 
-seed = Random.seed(12345)
+state = Random.init({ seed: 12345 })
 
 color_generator : Random.Generator(Color)
 color_generator = {
@@ -18,12 +18,12 @@ color_generator = {
 }.Random
 
 main! = |_args| {
-	{ value: color, .. } = Random.step(seed, color_generator)
+	{ value: color, .. } = Random.step(state, color_generator)
 	echo!("Color generated: ${Str.inspect(color)}\n")
 	Ok({})
 }
 
 expect {
-	{ value: color, .. } = Random.step(seed, color_generator)
-	color == { red: 136, green: 236, blue: 172, alpha: 78 }
+	{ value: color, .. } = Random.step(state, color_generator)
+	color == { red: 130, green: 83, blue: 252, alpha: 83 }
 }

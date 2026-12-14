@@ -1,5 +1,8 @@
 generated-docs/
 .roc-random-tmp/
+.roc-star/
+_apalache-out/
+roc-star-suite-*/
 
 # Generated docs site. Not checked in: every release ships it as a
 # roc-random-docs-<version>.tar.gz asset, and GitHub Pages deploys from there.
