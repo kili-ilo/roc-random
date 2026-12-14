@@ -47,19 +47,28 @@ philox_state = Random.init({ seed: 1234, algorithm: Philox })
 
 ## Non-uniform distributions
 
-Parameterized distributions use nominal config records with defaulted fields and validate parameters at construction time:
+Everyday distributions live directly on `Random` with defaulted config records and construction-time validation:
 
 ```roc
 latency_ms = Random.normal({ mean: 50.0, std_dev: 8.0, bounds: Above(0.0) })?
 arrivals = Random.poisson({ lambda: 3.5 })?
 heads = Random.binomial({ trials: 10, probability: 0.5 })?
-estimate = Random.pert({ lo: 2.0, mode: 4.0, hi: 12.0 })?
 ```
 
-Available distributions:
-- **Continuous**: `standard_normal`, `normal`, `log_normal`, `standard_exponential`, `exponential`, `triangular`, `pert`, `gamma`, `beta`, `quantiles`, plus `unit_open_f64` (strictly inside `[2^-53, 1 - 2^-53]`).
-- **Discrete**: `bernoulli`, `geometric`, `poisson`, `neg_bin`, `binomial`.
+Baseline distributions on `Random`:
+- **Continuous**: `standard_normal`, `normal`, `log_normal`, `standard_exponential`, `exponential`, `triangular`, `gamma`, `beta`, plus `unit_open_f64` (strictly inside `[2^-53, 1 - 2^-53]`).
+- **Discrete**: `bernoulli`, `geometric`, `poisson`, `binomial`.
 - **Weighted selection**: `choice_weighted` / `choice_weighted_try` and the `weighted` / `weighted_try` generator mixture combinator (`O(log K)` per draw).
+
+Specialized distributions (`pert`, `neg_bin`, `quantiles`), generic constructors parameterized over any open-interval uniform generator, compiled `CountTable`s, and direct `*_quantile` / `*_cdf` evaluators live on `Advanced.Distributions`:
+
+```roc
+import rand.Advanced.Distributions
+import rand.Advanced.Xoshiro
+
+estimate = Distributions.pert(Xoshiro.unit_open_f64, { lo: 2.0, mode: 4.0, hi: 12.0 })?
+{ value, .. } = Xoshiro.step(Xoshiro.seed(42), estimate)
+```
 
 ## Examples
 
@@ -78,7 +87,7 @@ Runnable examples live in `examples/`:
 
 ## Algorithms and `Advanced`
 
-Most code only needs `Random`. Import `rand.Advanced` (or `rand.Advanced.Xoshiro`, `rand.Advanced.Pcg`, `rand.Advanced.Philox`, `rand.Advanced.Math`) when you need algorithm-specific operations, zero dispatch overhead on `State`, or the deterministic binary64 math helpers (`ln`, `exp`, `expm1`, `log1p`, `norm_cdf`, `phi_diff`, `norm_inv_cdf`, `lgamma`, `inc_beta`).
+Most code only needs `Random`. Import `rand.Advanced` (or `rand.Advanced.Xoshiro`, `rand.Advanced.Pcg`, `rand.Advanced.Philox`, `rand.Advanced.Distributions`, `rand.Advanced.Math`) when you need algorithm-specific PRNG operations, zero dispatch overhead on `State`, generic or specialized distributions (`pert`, `neg_bin`, `quantiles`, compiled `CountTable`s, direct `*_quantile`/`*_cdf`), or the deterministic binary64 math helpers.
 
 | | `Random` (default) | `Advanced.Xoshiro` | `Advanced.Pcg` | `Advanced.Philox` |
 | --- | --- | --- | --- | --- |

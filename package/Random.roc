@@ -26,9 +26,10 @@ import Xoshiro
 ## ```
 ##
 ## Set `algorithm` to `Pcg` or `Philox` in `Random.init` to switch backing
-## PRNGs through this API, or import `Advanced.Xoshiro` / `Advanced.Pcg` /
-## `Advanced.Philox` directly for algorithm-specific operations (`jump`,
-## `long_jump`, `fast_forward`, `rewind`, `seed_variant`, `seek`, `block`).
+## PRNGs through this API. Import `Advanced` for direct PRNG engines
+## (`Advanced.Xoshiro`, `Advanced.Pcg`, `Advanced.Philox`), specialized and
+## generic distributions or CDF/quantile evaluators (`Advanced.Distributions`),
+## and deterministic binary64 math helpers (`Advanced.Math`).
 ##
 ## Not cryptographically secure. Do not use for keys, tokens, or secrets.
 Random :: [].{
@@ -96,9 +97,6 @@ Random :: [].{
 	## Options for `Random.triangular`.
 	TriangularConfig : Distributions.TriangularConfig
 
-	## Options for `Random.pert`.
-	PertConfig : Distributions.PertConfig
-
 	## Options for `Random.gamma`.
 	GammaConfig : Distributions.GammaConfig
 
@@ -108,17 +106,8 @@ Random :: [].{
 	## Options for `Random.poisson`.
 	PoissonConfig : Distributions.PoissonConfig
 
-	## Options for `Random.neg_bin`.
-	NegBinConfig : Distributions.NegBinConfig
-
 	## Options for `Random.binomial`.
 	BinomialConfig : Distributions.BinomialConfig
-
-	## Tail extrapolation mode for `Random.quantiles`.
-	TailMode : Distributions.TailMode
-
-	## Options for `Random.quantiles`.
-	QuantilesConfig : Distributions.QuantilesConfig
 
 	## Opaque generator state produced by `Random.init`.
 	State :: [
@@ -545,17 +534,6 @@ Random :: [].{
 	triangular : TriangularConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
 	triangular = |config| Distributions.triangular(unit_open_f64, config)
 
-	## PERT (scaled Beta) distribution on `[lo, hi]` with optional truncation.
-	##
-	## Shape weight `lambda` defaults to `4.0`. Requires finite `lo <= mode <= hi`
-	## with `lo < hi` and `lambda > 0.0`.
-	##
-	## ```roc
-	## estimate = Random.pert({ lo: 2.0, mode: 4.0, hi: 12.0 })?
-	## ```
-	pert : PertConfig -> Try(Generator(F64), [InvalidParams, TruncationMassTooSmall])
-	pert = |config| Distributions.pert(unit_open_f64, config)
-
 	## Gamma distribution with `shape > 0.0` and `scale > 0.0` (default `1.0`).
 	##
 	## Uses Marsaglia-Tsang with a `shape < 1.0` boost. Mean is `shape * scale`.
@@ -589,17 +567,6 @@ Random :: [].{
 	poisson : PoissonConfig -> Try(Generator(U64), [InvalidParams, EmptySupport, SupportTooWide])
 	poisson = |config| Distributions.poisson(unit_open_f64, config)
 
-	## Negative binomial (NB2) count distribution with optional truncation.
-	##
-	## Variance is `mean + dispersion * mean^2`. `dispersion` defaults to `0.0`
-	## (and values `< 1e-9` reduce to `Poisson(mean)`).
-	##
-	## ```roc
-	## overdispersed = Random.neg_bin({ mean: 5.0, dispersion: 0.4 })?
-	## ```
-	neg_bin : NegBinConfig -> Try(Generator(U64), [InvalidParams, EmptySupport, SupportTooWide])
-	neg_bin = |config| Distributions.neg_bin(unit_open_f64, config)
-
 	## Binomial count distribution over `trials` with success `probability` in `[0.0, 1.0]`.
 	##
 	## Supports optional `[min, max]` truncation.
@@ -609,20 +576,6 @@ Random :: [].{
 	## ```
 	binomial : BinomialConfig -> Try(Generator(U64), [InvalidParams, EmptySupport, SupportTooWide])
 	binomial = |config| Distributions.binomial(unit_open_f64, config)
-
-	## Piecewise quantile distribution defined by strictly increasing `{ p, value }` knots.
-	##
-	## Each `p` must lie strictly inside `(0.0, 1.0)`. Defaults to `log_scale: False`,
-	## `tails: Linear`, and `bounds: Unbounded`. Returns `Err(InfiniteTailVariance)`
-	## for open-upper log-scale exponential tails with Pareto index `<= 2.0`.
-	##
-	## ```roc
-	## cost = Random.quantiles({
-	##     knots: [{ p: 0.1, value: 5.0 }, { p: 0.5, value: 10.0 }, { p: 0.9, value: 25.0 }],
-	## })?
-	## ```
-	quantiles : QuantilesConfig -> Try(Generator(F64), [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
-	quantiles = |config| Distributions.quantiles(unit_open_f64, config)
 
 	## Mixture combinator selecting one `Generator` in `O(log K)` by relative weight.
 	##
@@ -913,18 +866,16 @@ expect {
 		and Random.step(Random.from_philox(ph), Random.u64).value == Philox.step(ph, Philox.u64).value
 }
 
-## Non-uniform distribution constructors work through Random with defaulted props.
+## Baseline non-uniform distribution constructors work through Random with defaulted props.
 expect {
 	state = Random.init({ seed: 42 })
 	norm_gen = Random.normal({ mean: 10.0, std_dev: 2.0 })?
 	trunc_norm = Random.normal({ bounds: Between({ lo: -1.0, hi: 1.0 }) })?
 	exp_gen = Random.exponential({})?
 	tri_gen = Random.triangular({})?
-	pert_gen = Random.pert({ lo: 1.0, mode: 3.0, hi: 10.0 })?
 	gam_gen = Random.gamma({ shape: 2.0 })?
 	bet_gen = Random.beta({ alpha: 2.0, beta: 5.0 })?
 	pois_gen = Random.poisson({ lambda: 4.5, min: 1 })?
-	nb_gen = Random.neg_bin({ mean: 5.0, dispersion: 0.5 })?
 	bin_gen = Random.binomial({ trials: 10, probability: 0.3 })?
 	bern_gen = Random.bernoulli(0.5)?
 	geom_gen = Random.geometric(0.25)?
@@ -934,11 +885,9 @@ expect {
 	tv = Random.step(state, trunc_norm).value
 	ev = Random.step(state, exp_gen).value
 	trv = Random.step(state, tri_gen).value
-	pv = Random.step(state, pert_gen).value
 	gv = Random.step(state, gam_gen).value
 	bv = Random.step(state, bet_gen).value
 	poiv = Random.step(state, pois_gen).value
-	nbv = Random.step(state, nb_gen).value
 	binv = Random.step(state, bin_gen).value
 	_ = Random.step(state, bern_gen).value
 	_ = Random.step(state, geom_gen).value
@@ -948,11 +897,9 @@ expect {
 		and tv >= -1.0 and tv <= 1.0
 		and ev >= 0.0 and ev.is_finite()
 		and trv >= 0.0 and trv <= 1.0
-		and pv >= 1.0 and pv <= 10.0
 		and gv >= 0.0 and gv.is_finite()
 		and bv >= 0.0 and bv <= 1.0
 		and poiv >= 1
-		and nbv < 1_000_000
 		and binv <= 10
 		and (mv == 1 or mv == 2)
 }

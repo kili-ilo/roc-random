@@ -3,16 +3,19 @@ app [main!] {
 	roc: "0.1.0",
 }
 
+import rand.Advanced.Distributions
 import rand.Random
 
-# Sample from non-uniform distributions configured with nominal props records.
+# Everyday distributions live directly on `Random`.
+# Specialized distributions (`pert`, `neg_bin`, `quantiles`), compiled count
+# tables, and direct CDF/quantile evaluators live on `Advanced.Distributions`.
 main! = |_args| {
 	state = Random.init({ seed: 2026 })
 
 	latency_ms = Random.normal({ mean: 50.0, std_dev: 8.0, bounds: Above(0.0) })?
 	arrivals = Random.poisson({ lambda: 3.5 })?
 	heads = Random.binomial({ trials: 10, probability: 0.5 })?
-	estimate = Random.pert({ lo: 2.0, mode: 4.0, hi: 12.0 })?
+	estimate = Distributions.pert(Random.unit_open_f64, { lo: 2.0, mode: 4.0, hi: 12.0 })?
 
 	sample_gen = {
 		latency_ms,
@@ -31,7 +34,7 @@ expect {
 	latency_ms = Random.normal({ mean: 50.0, std_dev: 8.0, bounds: Above(0.0) })?
 	arrivals = Random.poisson({ lambda: 3.5 })?
 	heads = Random.binomial({ trials: 10, probability: 0.5 })?
-	estimate = Random.pert({ lo: 2.0, mode: 4.0, hi: 12.0 })?
+	estimate = Distributions.pert(Random.unit_open_f64, { lo: 2.0, mode: 4.0, hi: 12.0 })?
 
 	sample = Random.step(state, { latency_ms, arrivals, heads, estimate }.Random).value
 
