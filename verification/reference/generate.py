@@ -41,6 +41,10 @@ def generate():
         for mode, lam in [(0.0, 4.0), (1.0, 4.0), (1.0, 100.0), (0.5, 6.0), (0.25, 8.0)]
         for u in probes
     ))
+    yield from rows("Pert", ("mode", "lambda", "u", "x"), (
+        (0.0, 1e18, u, float(-mp.expm1(mp.log1p(-mp.mpf(u)) / (10**18 + 1))))
+        for u in (0.5, 0.51)
+    ))
 
     def symmetric_beta(a, x):
         # Near the mean integrate the density directly. Huge, close shape
@@ -62,6 +66,8 @@ def generate():
                     (100001.0, 120000.0, 0.454), (2.5, 1e6, 2e-6),
                     (2.5, 1e6, 5e-6), (1e6, 2.5, 0.999995),
                 ])
+    beta.extend((a, b, x, float(mp.betainc(a, b, 0, x, regularized=True)))
+                for a, b, x in [(10000., 1e-12, .99999), (64., 2.0**-52, 1 - 1/512)])
     yield from rows("IncBeta", ("a", "b", "x", "p"), beta)
 
     # NB2 with mean 8 and dispersion 0.25 has n=4, p=1/3.
@@ -71,6 +77,25 @@ def generate():
         ("NegBin", stats.nbinom(4, 1/3), [0, 1, 5, 15, 40]),
     ]:
         yield from rows(name, ("n", "p"), ((n, float(dist.cdf(n))) for n in points))
+
+    # Verify both sides of the strict crossing in high precision before
+    # retaining a discrete counterexample. A rounded CDF can already be 1.
+    u = 1 - u_min
+    tail = 1 - mp.mpf(u)
+    def poisson_sf(k):
+        return mp.gammainc(k + 1, 0, 1000, regularized=True)
+
+    assert poisson_sf(1270) < tail <= poisson_sf(1269)
+    yield from rows("PoissonQ", ("lambda", "u", "n"), [(1000., u, 1270)])
+    n = int(mp.floor(mp.log(tail) / mp.log(mp.mpf(1000) / 1001)))
+    yield from rows("NegBinQ", ("mean", "dispersion", "u", "n"), [(1000., 1., u, n)])
+    p, u = 0.7728818515119767, 7.503606394381629e-16
+
+    def binomial_cdf(k):
+        return mp.betainc(2150-k, k+1, 0, 1-mp.mpf(p), regularized=True)
+
+    assert binomial_cdf(1500) <= u < binomial_cdf(1501)
+    yield from rows("BinomialQ", ("trials", "probability", "u", "n"), [(2150, p, u, 1501)])
 
 
 if __name__ == "__main__":
