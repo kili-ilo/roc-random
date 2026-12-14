@@ -49,8 +49,27 @@ Distributions :: [].{
 
 		## Build a `Generator` sampling from this table using `open_f64`.
 		generator : CountTable, Generator(state, F64) -> Generator(state, U64)
-		generator = |table, open_f64|
-			Core.map(open_f64, |u| table.sample_u(u))
+		generator = |CountTable.({ lo, hi, n_low, cdf }), open_f64| {
+			last_idx = cdf.len() - 1
+			|state| {
+				{ value: u, state: next_state } = open_f64(state)
+				var $b_lo = 0.U64
+				var $b_hi = last_idx
+				while $b_lo < $b_hi {
+					mid = $b_lo + ($b_hi - $b_lo) // 2
+					val = match cdf.get(mid) {
+						Ok(v) => v
+						Err(OutOfBounds) => crash "Distributions.CountTable.generator: midpoint out of bounds"
+					}
+					if u < val {
+						$b_hi = mid
+					} else {
+						$b_lo = mid + 1
+					}
+				}
+				{ value: clamp_u64(n_low + $b_lo, lo, hi), state: next_state }
+			}
+		}
 
 		## Tabulated CDF value `P(X <= n)` (`0.0` below support, `1.0` at or above max).
 		cdf_at : CountTable, U64 -> F64
@@ -215,12 +234,18 @@ Distributions :: [].{
 	## Standard normal distribution `N(0, 1)` via inverse CDF (`1` uniform per sample).
 	standard_normal : Generator(state, F64) -> Generator(state, F64)
 	standard_normal = |open_f64|
-		Core.map(open_f64, |u| norm_inv_clamped(u))
+		|state| {
+			{ value: u, state: next_state } = open_f64(state)
+			{ value: norm_inv_clamped(u), state: next_state }
+		}
 
 	## Standard exponential distribution `Exp(1)` via inverse CDF (`-ln(1 - u)`).
 	standard_exponential : Generator(state, F64) -> Generator(state, F64)
 	standard_exponential = |open_f64|
-		Core.map(open_f64, |u| 0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0))
+		|state| {
+			{ value: u, state: next_state } = open_f64(state)
+			{ value: 0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0), state: next_state }
+		}
 
 	# --------------------------------------------------------------------------
 	# Discrete scalar distributions
@@ -234,7 +259,12 @@ Distributions :: [].{
 		if probability.is_nan() or probability < 0.0 or probability > 1.0 {
 			return Err(InvalidProbability)
 		}
-		Ok(Core.map(open_f64, |u| u < probability))
+		Ok(
+			|state| {
+				{ value: u, state: next_state } = open_f64(state)
+				{ value: u < probability, state: next_state }
+			},
+		)
 	}
 
 	## Geometric distribution counting failures before the first success (`{0, 1, 2, ...}`).
@@ -247,17 +277,20 @@ Distributions :: [].{
 			return Err(InvalidProbability)
 		}
 		if probability == 1.0 {
-			return Ok(Core.map(open_f64, |_| 0))
+			return Ok(
+				|state| {
+					{ value: _, state: next_state } = open_f64(state)
+					{ value: 0, state: next_state }
+				},
+			)
 		}
 		log_q = Math.log1p(0.0 - probability) ?? 0.0
 		Ok(
-			Core.map(
-				open_f64,
-				|u| {
-					raw = (Math.log1p(0.0 - clamp_open(u)) ?? 0.0) / log_q
-					f64_floor_to_u64(raw)
-				},
-			),
+			|state| {
+				{ value: u, state: next_state } = open_f64(state)
+				raw = (Math.log1p(0.0 - clamp_open(u)) ?? 0.0) / log_q
+				{ value: f64_floor_to_u64(raw), state: next_state }
+			},
 		)
 	}
 
@@ -267,70 +300,61 @@ Distributions :: [].{
 
 	## Direct inverse CDF `Q(u)` for `NormalConfig` over `u` in `(0, 1)`.
 	normal_quantile : NormalConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
-	normal_quantile = |{ mean, std_dev, bounds }| {
-		if !mean.is_finite() or !std_dev.is_finite() or !(std_dev > 0.0) {
-			return Err(InvalidParams)
+	normal_quantile = |config|
+		match compile_normal(config)? {
+			NormalUnbounded({ mean, std_dev }) =>
+				Ok(|u| mean + std_dev * norm_inv_clamped(u))
+			NormalUpperTail({ mean, std_dev, lo, hi, tail_lo, mass, .. }) =>
+				Ok(
+					|u| {
+						q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
+						z = 0.0 - norm_inv_clamped(q)
+						clamp_f64(mean + std_dev * z, lo, hi)
+					},
+				)
+			NormalTruncated({ mean, std_dev, lo, hi, f_lo, mass, .. }) =>
+				Ok(
+					|u| {
+						up = clamp_open(f_lo + clamp_open(u) * mass)
+						z = norm_inv_clamped(up)
+						clamp_f64(mean + std_dev * z, lo, hi)
+					},
+				)
 		}
-		(lo, hi) = parse_bounds(bounds)?
-		if !lo.is_finite() and !hi.is_finite() {
-			return Ok(|u| mean + std_dev * norm_inv_clamped(u))
-		}
-		a = if (lo.is_finite()) (lo - mean) / std_dev else -(F64.infinity)
-		b = if (hi.is_finite()) (hi - mean) / std_dev else F64.infinity
-		mass = Math.phi_diff(a, b)
-		if !(mass >= min_truncation_mass) {
-			return Err(TruncationMassTooSmall)
-		}
-		if a > 0.0 {
-			tail_lo = if (b.is_finite()) Math.norm_cdf(0.0 - b) else 0.0
-			Ok(
-				|u| {
-					q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-					z = 0.0 - norm_inv_clamped(q)
-					clamp_f64(mean + std_dev * z, lo, hi)
-				},
-			)
-		} else {
-			f_lo = if (a.is_finite()) Math.norm_cdf(a) else 0.0
-			Ok(
-				|u| {
-					up = clamp_open(f_lo + clamp_open(u) * mass)
-					z = norm_inv_clamped(up)
-					clamp_f64(mean + std_dev * z, lo, hi)
-				},
-			)
-		}
-	}
 
 	## Direct CDF `F(x)` for `NormalConfig` (handles truncation via `Math.phi_diff`).
 	normal_cdf : NormalConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
-	normal_cdf = |{ mean, std_dev, bounds }| {
-		if !mean.is_finite() or !std_dev.is_finite() or !(std_dev > 0.0) {
-			return Err(InvalidParams)
+	normal_cdf = |config|
+		match compile_normal(config)? {
+			NormalUnbounded({ mean, std_dev }) =>
+				Ok(|x| Math.norm_cdf((x - mean) / std_dev))
+			NormalUpperTail({ mean, std_dev, lo, hi, a, mass, .. }) =>
+				Ok(
+					|x|
+						if x.is_nan() {
+							x
+						} else if x <= lo {
+							0.0
+						} else if x >= hi {
+							1.0
+						} else {
+							clamp_f64(Math.phi_diff(a, (x - mean) / std_dev) / mass, 0.0, 1.0)
+						},
+				)
+			NormalTruncated({ mean, std_dev, lo, hi, a, mass, .. }) =>
+				Ok(
+					|x|
+						if x.is_nan() {
+							x
+						} else if x <= lo {
+							0.0
+						} else if x >= hi {
+							1.0
+						} else {
+							clamp_f64(Math.phi_diff(a, (x - mean) / std_dev) / mass, 0.0, 1.0)
+						},
+				)
 		}
-		(lo, hi) = parse_bounds(bounds)?
-		if !lo.is_finite() and !hi.is_finite() {
-			return Ok(|x| Math.norm_cdf((x - mean) / std_dev))
-		}
-		a = if (lo.is_finite()) (lo - mean) / std_dev else -(F64.infinity)
-		b = if (hi.is_finite()) (hi - mean) / std_dev else F64.infinity
-		mass = Math.phi_diff(a, b)
-		if !(mass >= min_truncation_mass) {
-			return Err(TruncationMassTooSmall)
-		}
-		Ok(
-			|x|
-				if x.is_nan() {
-					x
-				} else if x <= lo {
-					0.0
-				} else if x >= hi {
-					1.0
-				} else {
-					clamp_f64(Math.phi_diff(a, (x - mean) / std_dev) / mass, 0.0, 1.0)
-				},
-		)
-	}
 
 	## Normal distribution `N(mean, std_dev^2)` with optional truncation bounds.
 	##
@@ -338,94 +362,105 @@ Distributions :: [].{
 	## is invalid; returns `Err(TruncationMassTooSmall)` if the truncated probability
 	## mass is below `1e-12`.
 	normal : Generator(state, F64), NormalConfig -> Try(Generator(state, F64), [InvalidParams, TruncationMassTooSmall])
-	normal = |open_f64, config| Ok(Core.map(open_f64, normal_quantile(config)?))
+	normal = |open_f64, config|
+		match compile_normal(config)? {
+			NormalUnbounded({ mean, std_dev }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						{ value: mean + std_dev * norm_inv_clamped(u), state: next_state }
+					},
+				)
+			NormalUpperTail({ mean, std_dev, lo, hi, tail_lo, mass, .. }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
+						z = 0.0 - norm_inv_clamped(q)
+						{ value: clamp_f64(mean + std_dev * z, lo, hi), state: next_state }
+					},
+				)
+			NormalTruncated({ mean, std_dev, lo, hi, f_lo, mass, .. }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						up = clamp_open(f_lo + clamp_open(u) * mass)
+						z = norm_inv_clamped(up)
+						{ value: clamp_f64(mean + std_dev * z, lo, hi), state: next_state }
+					},
+				)
+		}
 
 	## Direct inverse CDF `Q(u)` for `LogNormalConfig` over `u` in `(0, 1)`.
 	log_normal_quantile : LogNormalConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
-	log_normal_quantile = |{ mu, sigma, bounds }| {
-		if !mu.is_finite() or !sigma.is_finite() or !(sigma > 0.0) {
-			return Err(InvalidParams)
+	log_normal_quantile = |config|
+		match compile_log_normal(config)? {
+			LogNormalUnbounded({ mu, sigma }) =>
+				Ok(|u| Math.exp(mu + sigma * norm_inv_clamped(u)))
+			LogNormalUpperTail({ mu, sigma, lo, hi, tail_lo, mass, .. }) =>
+				Ok(
+					|u| {
+						q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
+						z = 0.0 - norm_inv_clamped(q)
+						clamp_f64(Math.exp(mu + sigma * z), lo, hi)
+					},
+				)
+			LogNormalTruncated({ mu, sigma, lo, hi, f_lo, mass, .. }) =>
+				Ok(
+					|u| {
+						up = clamp_open(f_lo + clamp_open(u) * mass)
+						z = norm_inv_clamped(up)
+						clamp_f64(Math.exp(mu + sigma * z), lo, hi)
+					},
+				)
 		}
-		(lo_raw, hi) = parse_bounds(bounds)?
-		if lo_raw <= 0.0 and !hi.is_finite() {
-			return Ok(|u| Math.exp(mu + sigma * norm_inv_clamped(u)))
-		}
-		if !(hi > 0.0) {
-			return Err(TruncationMassTooSmall)
-		}
-		lo = max_f64(lo_raw, 0.0)
-		a = if (lo > 0.0) ((Math.ln(lo) ?? -(F64.infinity)) - mu) / sigma else -(F64.infinity)
-		b = if (hi.is_finite()) ((Math.ln(hi) ?? -(F64.infinity)) - mu) / sigma else F64.infinity
-		mass = Math.phi_diff(a, b)
-		if !(mass >= min_truncation_mass) {
-			return Err(TruncationMassTooSmall)
-		}
-		if a > 0.0 {
-			tail_lo = if (b.is_finite()) Math.norm_cdf(0.0 - b) else 0.0
-			Ok(
-				|u| {
-					q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-					z = 0.0 - norm_inv_clamped(q)
-					clamp_f64(Math.exp(mu + sigma * z), lo, hi)
-				},
-			)
-		} else {
-			f_lo = if (a.is_finite()) Math.norm_cdf(a) else 0.0
-			Ok(
-				|u| {
-					up = clamp_open(f_lo + clamp_open(u) * mass)
-					z = norm_inv_clamped(up)
-					clamp_f64(Math.exp(mu + sigma * z), lo, hi)
-				},
-			)
-		}
-	}
 
 	## Direct CDF `F(x)` for `LogNormalConfig`.
 	log_normal_cdf : LogNormalConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
-	log_normal_cdf = |{ mu, sigma, bounds }| {
-		if !mu.is_finite() or !sigma.is_finite() or !(sigma > 0.0) {
-			return Err(InvalidParams)
+	log_normal_cdf = |config|
+		match compile_log_normal(config)? {
+			LogNormalUnbounded({ mu, sigma }) =>
+				Ok(
+					|x|
+						if x.is_nan() {
+							x
+						} else if !(x > 0.0) {
+							0.0
+						} else if !x.is_finite() {
+							1.0
+						} else {
+							Math.norm_cdf(((Math.ln(x) ?? -(F64.infinity)) - mu) / sigma)
+						},
+				)
+			LogNormalUpperTail({ mu, sigma, lo, hi, a, mass, .. }) =>
+				Ok(
+					|x|
+						if x.is_nan() {
+							x
+						} else if x <= lo {
+							0.0
+						} else if x >= hi {
+							1.0
+						} else {
+							z = ((Math.ln(x) ?? -(F64.infinity)) - mu) / sigma
+							clamp_f64(Math.phi_diff(a, z) / mass, 0.0, 1.0)
+						},
+				)
+			LogNormalTruncated({ mu, sigma, lo, hi, a, mass, .. }) =>
+				Ok(
+					|x|
+						if x.is_nan() {
+							x
+						} else if x <= lo {
+							0.0
+						} else if x >= hi {
+							1.0
+						} else {
+							z = ((Math.ln(x) ?? -(F64.infinity)) - mu) / sigma
+							clamp_f64(Math.phi_diff(a, z) / mass, 0.0, 1.0)
+						},
+				)
 		}
-		(lo_raw, hi) = parse_bounds(bounds)?
-		if lo_raw <= 0.0 and !hi.is_finite() {
-			return Ok(
-				|x|
-					if x.is_nan() {
-						x
-					} else if !(x > 0.0) {
-						0.0
-					} else if !x.is_finite() {
-						1.0
-					} else {
-						Math.norm_cdf(((Math.ln(x) ?? -(F64.infinity)) - mu) / sigma)
-					},
-			)
-		}
-		if !(hi > 0.0) {
-			return Err(TruncationMassTooSmall)
-		}
-		lo = max_f64(lo_raw, 0.0)
-		a = if (lo > 0.0) ((Math.ln(lo) ?? -(F64.infinity)) - mu) / sigma else -(F64.infinity)
-		b = if (hi.is_finite()) ((Math.ln(hi) ?? -(F64.infinity)) - mu) / sigma else F64.infinity
-		mass = Math.phi_diff(a, b)
-		if !(mass >= min_truncation_mass) {
-			return Err(TruncationMassTooSmall)
-		}
-		Ok(
-			|x|
-				if x.is_nan() {
-					x
-				} else if x <= lo {
-					0.0
-				} else if x >= hi {
-					1.0
-				} else {
-					z = ((Math.ln(x) ?? -(F64.infinity)) - mu) / sigma
-					clamp_f64(Math.phi_diff(a, z) / mass, 0.0, 1.0)
-				},
-		)
-	}
 
 	## Log-normal distribution (`ln(X) ~ N(mu, sigma^2)`) with optional truncation bounds.
 	##
@@ -433,7 +468,34 @@ Distributions :: [].{
 	## is invalid; returns `Err(TruncationMassTooSmall)` if the truncated probability
 	## mass on `(0, +inf)` intersected with `bounds` is below `1e-12`.
 	log_normal : Generator(state, F64), LogNormalConfig -> Try(Generator(state, F64), [InvalidParams, TruncationMassTooSmall])
-	log_normal = |open_f64, config| Ok(Core.map(open_f64, log_normal_quantile(config)?))
+	log_normal = |open_f64, config|
+		match compile_log_normal(config)? {
+			LogNormalUnbounded({ mu, sigma }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						{ value: Math.exp(mu + sigma * norm_inv_clamped(u)), state: next_state }
+					},
+				)
+			LogNormalUpperTail({ mu, sigma, lo, hi, tail_lo, mass, .. }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						q = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
+						z = 0.0 - norm_inv_clamped(q)
+						{ value: clamp_f64(Math.exp(mu + sigma * z), lo, hi), state: next_state }
+					},
+				)
+			LogNormalTruncated({ mu, sigma, lo, hi, f_lo, mass, .. }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						up = clamp_open(f_lo + clamp_open(u) * mass)
+						z = norm_inv_clamped(up)
+						{ value: clamp_f64(Math.exp(mu + sigma * z), lo, hi), state: next_state }
+					},
+				)
+		}
 
 	## Direct inverse CDF `Q(u)` for `ExponentialConfig` over `u` in `(0, 1)`.
 	exponential_quantile : ExponentialConfig -> Try((F64 -> F64), [InvalidRate])
@@ -466,78 +528,56 @@ Distributions :: [].{
 	##
 	## Returns `Err(InvalidRate)` if `rate` is non-finite or `<= 0`.
 	exponential : Generator(state, F64), ExponentialConfig -> Try(Generator(state, F64), [InvalidRate])
-	exponential = |open_f64, config| Ok(Core.map(open_f64, exponential_quantile(config)?))
+	exponential = |open_f64, { rate }| {
+		if !rate.is_finite() or !(rate > 0.0) {
+			return Err(InvalidRate)
+		}
+		Ok(
+			|state| {
+				{ value: u, state: next_state } = open_f64(state)
+				{ value: (0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0)) / rate, state: next_state }
+			},
+		)
+	}
 
 	## Direct inverse CDF `Q(u)` for `TriangularConfig` over `u` in `(0, 1)`.
 	triangular_quantile : TriangularConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
-	triangular_quantile = |{ lo, hi, mode, bounds }| {
-		if !lo.is_finite() or !hi.is_finite() or !mode.is_finite() or !(lo < hi) or mode < lo or mode > hi {
-			return Err(InvalidParams)
+	triangular_quantile = |config|
+		match compile_triangular_quantile(config)? {
+			TriUnbounded({ lo, hi, span, fc, rc }) =>
+				Ok(
+					|u| {
+						u0 = clamp_open(u)
+						x =
+							if u0 < fc {
+								lo + span * sqrt_pos(u0 * fc)
+							} else {
+								hi - span * sqrt_pos((1.0 - u0) * rc)
+							}
+						clamp_f64(x, lo, hi)
+					},
+				)
+			TriUpperTail({ hi, span, rc, t_lo, t_hi, s_hi, mass }) =>
+				Ok(
+					|u| {
+						q = clamp_open(s_hi + (1.0 - clamp_open(u)) * mass)
+						clamp_f64(hi - span * sqrt_pos(q * rc), t_lo, t_hi)
+					},
+				)
+			TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, mass }) =>
+				Ok(
+					|u| {
+						up = clamp_open(f_lo + clamp_open(u) * mass)
+						x =
+							if up < fc {
+								lo + span * sqrt_pos(up * fc)
+							} else {
+								hi - span * sqrt_pos((1.0 - up) * rc)
+							}
+						clamp_f64(x, t_lo, t_hi)
+					},
+				)
 		}
-		span = hi - lo
-		if !span.is_finite() {
-			return Err(InvalidParams)
-		}
-		(b_lo, b_hi) = parse_bounds(bounds)?
-		t_lo = max_f64(lo, b_lo)
-		t_hi = min_f64(hi, b_hi)
-		if !(t_lo < t_hi) {
-			return Err(TruncationMassTooSmall)
-		}
-		left = mode - lo
-		right = hi - mode
-		fc = left / span
-		rc = right / span
-
-		if t_lo <= lo and t_hi >= hi {
-			return Ok(
-				|u| {
-					u0 = clamp_open(u)
-					x =
-						if u0 < fc {
-							lo + span * sqrt_pos(u0 * fc)
-						} else {
-							hi - span * sqrt_pos((1.0 - u0) * rc)
-						}
-					clamp_f64(x, lo, hi)
-				},
-			)
-		}
-
-		if t_lo >= mode and right > 0.0 {
-			s_lo = ((hi - t_lo) / span) * ((hi - t_lo) / right)
-			s_hi = ((hi - t_hi) / span) * ((hi - t_hi) / right)
-			mass = s_lo - s_hi
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|u| {
-					q = clamp_open(s_hi + (1.0 - clamp_open(u)) * mass)
-					clamp_f64(hi - span * sqrt_pos(q * rc), t_lo, t_hi)
-				},
-			)
-		} else {
-			f_lo = tri_cdf(t_lo, lo, hi, mode, span, left, right, fc)
-			f_hi = tri_cdf(t_hi, lo, hi, mode, span, left, right, fc)
-			mass = f_hi - f_lo
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|u| {
-					up = clamp_open(f_lo + clamp_open(u) * mass)
-					x =
-						if up < fc {
-							lo + span * sqrt_pos(up * fc)
-						} else {
-							hi - span * sqrt_pos((1.0 - up) * rc)
-						}
-					clamp_f64(x, t_lo, t_hi)
-				},
-			)
-		}
-	}
 
 	## Direct CDF `F(x)` for `TriangularConfig`.
 	triangular_cdf : TriangularConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
@@ -586,69 +626,67 @@ Distributions :: [].{
 	## Returns `Err(InvalidParams)` if parameters or `bounds` are invalid; returns
 	## `Err(TruncationMassTooSmall)` if the surviving mass is below `1e-12`.
 	triangular : Generator(state, F64), TriangularConfig -> Try(Generator(state, F64), [InvalidParams, TruncationMassTooSmall])
-	triangular = |open_f64, config| Ok(Core.map(open_f64, triangular_quantile(config)?))
+	triangular = |open_f64, config|
+		match compile_triangular_quantile(config)? {
+			TriUnbounded({ lo, hi, span, fc, rc }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						u0 = clamp_open(u)
+						x =
+							if u0 < fc {
+								lo + span * sqrt_pos(u0 * fc)
+							} else {
+								hi - span * sqrt_pos((1.0 - u0) * rc)
+							}
+						{ value: clamp_f64(x, lo, hi), state: next_state }
+					},
+				)
+			TriUpperTail({ hi, span, rc, t_lo, t_hi, s_hi, mass }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						q = clamp_open(s_hi + (1.0 - clamp_open(u)) * mass)
+						{ value: clamp_f64(hi - span * sqrt_pos(q * rc), t_lo, t_hi), state: next_state }
+					},
+				)
+			TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, mass }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						up = clamp_open(f_lo + clamp_open(u) * mass)
+						x =
+							if up < fc {
+								lo + span * sqrt_pos(up * fc)
+							} else {
+								hi - span * sqrt_pos((1.0 - up) * rc)
+							}
+						{ value: clamp_f64(x, t_lo, t_hi), state: next_state }
+					},
+				)
+		}
 
 	## Direct monotone inverse CDF `Q(u)` for `PertConfig` over `u` in `(0, 1)`.
 	pert_quantile : PertConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
-	pert_quantile = |{ lo, mode, hi, lambda, bounds }| {
-		if !lo.is_finite() or !mode.is_finite() or !hi.is_finite() or !lambda.is_finite() {
-			return Err(InvalidParams)
+	pert_quantile = |config|
+		match compile_pert_quantile(config)? {
+			PertUpperTail({ hi, span, alpha, beta_param, log_beta, t_lo, t_hi, s_lo, s_hi, tail_lo, mass }) =>
+				Ok(
+					|u| {
+						target = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
+						s = beta_inv_cdf(target, beta_param, alpha, log_beta, s_lo, s_hi)
+						clamp_f64(hi - span * s, t_lo, t_hi)
+					},
+				)
+			PertLower({ lo, span, alpha, beta_param, log_beta, t_lo, t_hi, u_lo, u_hi, f_lo, mass }) =>
+				Ok(
+					|u| {
+						target = clamp_open(f_lo + clamp_open(u) * mass)
+						t = beta_inv_cdf(target, alpha, beta_param, log_beta, u_lo, u_hi)
+						clamp_f64(lo + span * t, t_lo, t_hi)
+					},
+				)
 		}
-		if !(lo < hi) or mode < lo or mode > hi or !(lambda > 0.0) {
-			return Err(InvalidParams)
-		}
-		span = hi - lo
-		if !span.is_finite() {
-			return Err(InvalidParams)
-		}
-		(b_lo, b_hi) = parse_bounds(bounds)?
-		t_lo = max_f64(lo, b_lo)
-		t_hi = min_f64(hi, b_hi)
-		if !(t_lo < t_hi) {
-			return Err(TruncationMassTooSmall)
-		}
-		alpha = 1.0 + lambda * ((mode - lo) / span)
-		beta_param = 1.0 + lambda * ((hi - mode) / span)
-		if !alpha.is_finite() or !beta_param.is_finite() {
-			return Err(InvalidParams)
-		}
-		u_lo = clamp_f64((t_lo - lo) / span, 0.0, 1.0)
-		u_hi = clamp_f64((t_hi - lo) / span, 0.0, 1.0)
-		log_beta = Math.lgamma(alpha) + Math.lgamma(beta_param) - Math.lgamma(alpha + beta_param)
-		split = (alpha + 1.0) / (alpha + beta_param + 2.0)
-
-		if u_lo > split {
-			s_lo = 1.0 - u_hi
-			s_hi = 1.0 - u_lo
-			tail_lo = Math.inc_beta(s_lo, beta_param, alpha)
-			tail_hi = Math.inc_beta(s_hi, beta_param, alpha)
-			mass = tail_hi - tail_lo
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|u| {
-					target = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
-					s = beta_inv_cdf(target, beta_param, alpha, log_beta, s_lo, s_hi)
-					clamp_f64(hi - span * s, t_lo, t_hi)
-				},
-			)
-		} else {
-			f_lo = Math.inc_beta(u_lo, alpha, beta_param)
-			f_hi = Math.inc_beta(u_hi, alpha, beta_param)
-			mass = f_hi - f_lo
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|u| {
-					target = clamp_open(f_lo + clamp_open(u) * mass)
-					t = beta_inv_cdf(target, alpha, beta_param, log_beta, u_lo, u_hi)
-					clamp_f64(lo + span * t, t_lo, t_hi)
-				},
-			)
-		}
-	}
 
 	## Direct CDF `F(x)` for `PertConfig`.
 	pert_cdf : PertConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
@@ -753,14 +791,45 @@ Distributions :: [].{
 			if !alpha.is_finite() or !beta_param.is_finite() {
 				return Err(InvalidParams)
 			}
+			if alpha == 1.0 and beta_param == 1.0 {
+				return Ok(
+					|state| {
+						{ value: t, state: next_state } = open_f64(state)
+						{ value: clamp_f64(lo + span * t, lo, hi), state: next_state }
+					},
+				)
+			}
+			d1 = alpha - (1.0 / 3.0)
+			c1 = 1.0 / sqrt_pos(9.0 * d1)
+			d2 = beta_param - (1.0 / 3.0)
+			c2 = 1.0 / sqrt_pos(9.0 * d2)
 			return Ok(
-				Core.map(
-					beta_unit_gen(open_f64, alpha, beta_param),
-					|t| clamp_f64(lo + span * t, lo, hi),
-				),
+				|state| {
+					{ value: t, state: next_state } = draw_beta_ge1(open_f64, state, alpha, d1, c1, beta_param, d2, c2)
+					{ value: clamp_f64(lo + span * t, lo, hi), state: next_state }
+				},
 			)
 		}
-		Ok(Core.map(open_f64, pert_quantile(config)?))
+		match compile_pert_quantile(config)? {
+			PertUpperTail({ hi: p_hi, span: p_span, alpha, beta_param, log_beta, t_lo: p_t_lo, t_hi: p_t_hi, s_lo, s_hi, tail_lo, mass }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						target = clamp_open(tail_lo + (1.0 - clamp_open(u)) * mass)
+						s = beta_inv_cdf(target, beta_param, alpha, log_beta, s_lo, s_hi)
+						{ value: clamp_f64(p_hi - p_span * s, p_t_lo, p_t_hi), state: next_state }
+					},
+				)
+			PertLower({ lo: p_lo, span: p_span, alpha, beta_param, log_beta, t_lo: p_t_lo, t_hi: p_t_hi, u_lo, u_hi, f_lo, mass }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						target = clamp_open(f_lo + clamp_open(u) * mass)
+						t = beta_inv_cdf(target, alpha, beta_param, log_beta, u_lo, u_hi)
+						{ value: clamp_f64(p_lo + p_span * t, p_t_lo, p_t_hi), state: next_state }
+					},
+				)
+		}
 	}
 
 	## Gamma distribution with `shape > 0` and `scale > 0` (`mean = shape * scale`).
@@ -773,15 +842,28 @@ Distributions :: [].{
 			return Err(InvalidParams)
 		}
 		if shape == 1.0 {
-			return Ok(Core.map(open_f64, |u| (0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0)) * scale))
+			return Ok(
+				|state| {
+					{ value: u, state: next_state } = open_f64(state)
+					{ value: (0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0)) * scale, state: next_state }
+				},
+			)
 		}
 		if shape > 1.0 {
-			Ok(Core.map(gamma_ge1(open_f64, shape), |g| g * scale))
-		} else {
-			boost_gen = gamma_ge1(open_f64, shape + 1.0)
+			d = shape - (1.0 / 3.0)
+			c = 1.0 / sqrt_pos(9.0 * d)
 			Ok(
 				|state| {
-					{ value: g, state: state2 } = boost_gen(state)
+					{ value: g, state: next_state } = draw_gamma_ge1(open_f64, state, d, c)
+					{ value: g * scale, state: next_state }
+				},
+			)
+		} else {
+			d = (shape + 1.0) - (1.0 / 3.0)
+			c = 1.0 / sqrt_pos(9.0 * d)
+			Ok(
+				|state| {
+					{ value: g, state: state2 } = draw_gamma_ge1(open_f64, state, d, c)
 					{ value: u, state: state3 } = open_f64(state2)
 					factor = Math.exp((Math.ln(clamp_open(u)) ?? 0.0) / shape)
 					{ value: g * factor * scale, state: state3 }
@@ -894,120 +976,198 @@ Distributions :: [].{
 
 	## Direct inverse CDF `Q(u)` for `QuantilesConfig` over `u` in `(0, 1)`.
 	quantiles_quantile : QuantilesConfig -> Try((F64 -> F64), [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
-	quantiles_quantile = |config| {
-		{ table, lo, hi, pm, ym, vm, tail_scale, upper_exp } = compile_quantiles(config)?
-		if !lo.is_finite() and !hi.is_finite() {
-			return Ok(|u| q_inv(table, clamp_open(u)))
+	quantiles_quantile = |config|
+		match compile_quantiles(config)? {
+			QuantilesUnbounded(table) =>
+				Ok(|u| q_inv(table, clamp_open(u)))
+			QuantilesUpperExp({ lo, hi, pm, ym, s_u_1mp, log_scale, surv_hi, mass, .. }) =>
+				Ok(
+					|u| {
+						q = clamp_open(surv_hi + (1.0 - clamp_open(u)) * mass)
+						y_out = ym - (Math.ln(q / (1.0 - pm)) ?? 0.0) * s_u_1mp
+						x_out = if (log_scale) Math.exp(y_out) else y_out
+						clamp_f64(x_out, lo, hi)
+					},
+				)
+			QuantilesTruncated({ table, lo, hi, f_lo, mass }) =>
+				Ok(
+					|u| {
+						up = clamp_open(f_lo + clamp_open(u) * mass)
+						clamp_f64(q_inv(table, up), lo, hi)
+					},
+				)
 		}
-		if upper_exp {
-			surv_lo =
-				if lo == vm {
-					1.0 - pm
-				} else {
-					y_lo = if (table.log_scale) (Math.ln(lo) ?? -(F64.infinity)) else lo
-					(1.0 - pm) * Math.exp(0.0 - (y_lo - ym) / tail_scale)
-				}
-			surv_hi =
-				if !hi.is_finite() {
-					0.0
-				} else {
-					y_hi = if (table.log_scale) (Math.ln(hi) ?? -(F64.infinity)) else hi
-					(1.0 - pm) * Math.exp(0.0 - (y_hi - ym) / tail_scale)
-				}
-			mass = surv_lo - surv_hi
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|u| {
-					q = clamp_open(surv_hi + (1.0 - clamp_open(u)) * mass)
-					y_out = ym - (Math.ln(q / (1.0 - pm)) ?? 0.0) * tail_scale
-					x_out = if (table.log_scale) Math.exp(y_out) else y_out
-					clamp_f64(x_out, lo, hi)
-				},
-			)
-		} else {
-			f_lo = q_cdf(table, lo)
-			f_hi = q_cdf(table, hi)
-			mass = f_hi - f_lo
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|u| {
-					up = clamp_open(f_lo + clamp_open(u) * mass)
-					clamp_f64(q_inv(table, up), lo, hi)
-				},
-			)
-		}
-	}
 
 	## Direct CDF `F(x)` for `QuantilesConfig`.
 	quantiles_cdf : QuantilesConfig -> Try((F64 -> F64), [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
-	quantiles_cdf = |config| {
-		{ table, lo, hi, pm, ym, vm, tail_scale, upper_exp } = compile_quantiles(config)?
-		if !lo.is_finite() and !hi.is_finite() {
-			return Ok(|x| if (x.is_nan()) x else q_cdf(table, x))
+	quantiles_cdf = |config|
+		match compile_quantiles(config)? {
+			QuantilesUnbounded(table) =>
+				Ok(|x| if (x.is_nan()) x else q_cdf(table, x))
+			QuantilesUpperExp({ lo, hi, pm, ym, s_u_1mp, log_scale, surv_lo, mass, .. }) =>
+				Ok(
+					|x|
+						if x.is_nan() {
+							x
+						} else if x <= lo {
+							0.0
+						} else if x >= hi {
+							1.0
+						} else {
+							y_x = if (log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
+							surv_x = (1.0 - pm) * Math.exp(0.0 - (y_x - ym) / s_u_1mp)
+							clamp_f64((surv_lo - surv_x) / mass, 0.0, 1.0)
+						},
+				)
+			QuantilesTruncated({ table, lo, hi, f_lo, mass }) =>
+				Ok(
+					|x|
+						if x.is_nan() {
+							x
+						} else if x <= lo {
+							0.0
+						} else if x >= hi {
+							1.0
+						} else {
+							clamp_f64((q_cdf(table, x) - f_lo) / mass, 0.0, 1.0)
+						},
+				)
 		}
-		if upper_exp {
-			surv_lo =
-				if lo == vm {
-					1.0 - pm
-				} else {
-					y_lo = if (table.log_scale) (Math.ln(lo) ?? -(F64.infinity)) else lo
-					(1.0 - pm) * Math.exp(0.0 - (y_lo - ym) / tail_scale)
-				}
-			surv_hi =
-				if !hi.is_finite() {
-					0.0
-				} else {
-					y_hi = if (table.log_scale) (Math.ln(hi) ?? -(F64.infinity)) else hi
-					(1.0 - pm) * Math.exp(0.0 - (y_hi - ym) / tail_scale)
-				}
-			mass = surv_lo - surv_hi
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|x|
-					if x.is_nan() {
-						x
-					} else if x <= lo {
-						0.0
-					} else if x >= hi {
-						1.0
-					} else {
-						y_x = if (table.log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
-						surv_x = (1.0 - pm) * Math.exp(0.0 - (y_x - ym) / tail_scale)
-						clamp_f64((surv_lo - surv_x) / mass, 0.0, 1.0)
-					},
-			)
-		} else {
-			f_lo = q_cdf(table, lo)
-			f_hi = q_cdf(table, hi)
-			mass = f_hi - f_lo
-			if !(mass >= min_truncation_mass) {
-				return Err(TruncationMassTooSmall)
-			}
-			Ok(
-				|x|
-					if x.is_nan() {
-						x
-					} else if x <= lo {
-						0.0
-					} else if x >= hi {
-						1.0
-					} else {
-						clamp_f64((q_cdf(table, x) - f_lo) / mass, 0.0, 1.0)
-					},
-			)
-		}
-	}
 
 	## Distribution defined by piecewise-linear quantile knots with linear or
 	## exponential tails, optional log-scale interpolation, and optional truncation.
 	quantiles : Generator(state, F64), QuantilesConfig -> Try(Generator(state, F64), [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
-	quantiles = |open_f64, config| Ok(Core.map(open_f64, quantiles_quantile(config)?))
+	quantiles = |open_f64, config|
+		match compile_quantiles(config)? {
+			QuantilesUnbounded({ knots, p1, pm, v1, vm, y1, ym, s_l, s_u, s_l_p1, s_u_1mp, log_scale, tails }) => {
+				m = knots.len()
+				Ok(
+					|state| {
+						{ value: raw_u, state: next_state } = open_f64(state)
+						u = clamp_open(raw_u)
+						val =
+							if u < p1 {
+								y =
+									match tails {
+										Exponential => y1 + (Math.ln(u / p1) ?? -(F64.infinity)) * s_l_p1
+										Linear => y1 + (u - p1) * s_l
+									}
+								if (log_scale) Math.exp(y) else y
+							} else if u > pm {
+								y =
+									match tails {
+										Exponential => ym - (Math.ln((1.0 - u) / (1.0 - pm)) ?? -(F64.infinity)) * s_u_1mp
+										Linear => ym + (u - pm) * s_u
+									}
+								if (log_scale) Math.exp(y) else y
+							} else {
+								var $b_lo = 0.U64
+								var $b_hi = m
+								while $b_lo < $b_hi {
+									mid = $b_lo + ($b_hi - $b_lo) // 2
+									kp = match knots.get(mid) {
+										Ok(k) => k.p
+										Err(OutOfBounds) => 0.0
+									}
+									if kp > u {
+										$b_hi = mid
+									} else {
+										$b_lo = mid + 1
+									}
+								}
+								raw_i = if ($b_lo == 0) 0 else $b_lo - 1
+								i = if (raw_i + 2 > m) m - 2 else raw_i
+								ka = match knots.get(i) {
+									Ok(k) => k
+									Err(OutOfBounds) => { p: p1, v: v1, y: y1 }
+								}
+								kb = match knots.get(i + 1) {
+									Ok(k) => k
+									Err(OutOfBounds) => { p: pm, v: vm, y: ym }
+								}
+								if u == ka.p {
+									ka.v
+								} else if u == kb.p {
+									kb.v
+								} else {
+									y = ka.y + (u - ka.p) * (kb.y - ka.y) / (kb.p - ka.p)
+									if (log_scale) Math.exp(y) else y
+								}
+							}
+						{ value: val, state: next_state }
+					},
+				)
+			}
+			QuantilesUpperExp({ lo, hi, pm, ym, s_u_1mp, log_scale, surv_hi, mass, .. }) =>
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = open_f64(state)
+						q = clamp_open(surv_hi + (1.0 - clamp_open(u)) * mass)
+						y_out = ym - (Math.ln(q / (1.0 - pm)) ?? 0.0) * s_u_1mp
+						x_out = if (log_scale) Math.exp(y_out) else y_out
+						{ value: clamp_f64(x_out, lo, hi), state: next_state }
+					},
+				)
+			QuantilesTruncated({ table: { knots, p1, pm, v1, vm, y1, ym, s_l, s_u, s_l_p1, s_u_1mp, log_scale, tails }, lo, hi, f_lo, mass }) => {
+				m = knots.len()
+				Ok(
+					|state| {
+						{ value: raw_u, state: next_state } = open_f64(state)
+						u = clamp_open(f_lo + clamp_open(raw_u) * mass)
+						val =
+							if u < p1 {
+								y =
+									match tails {
+										Exponential => y1 + (Math.ln(u / p1) ?? -(F64.infinity)) * s_l_p1
+										Linear => y1 + (u - p1) * s_l
+									}
+								if (log_scale) Math.exp(y) else y
+							} else if u > pm {
+								y =
+									match tails {
+										Exponential => ym - (Math.ln((1.0 - u) / (1.0 - pm)) ?? -(F64.infinity)) * s_u_1mp
+										Linear => ym + (u - pm) * s_u
+									}
+								if (log_scale) Math.exp(y) else y
+							} else {
+								var $b_lo = 0.U64
+								var $b_hi = m
+								while $b_lo < $b_hi {
+									mid = $b_lo + ($b_hi - $b_lo) // 2
+									kp = match knots.get(mid) {
+										Ok(k) => k.p
+										Err(OutOfBounds) => 0.0
+									}
+									if kp > u {
+										$b_hi = mid
+									} else {
+										$b_lo = mid + 1
+									}
+								}
+								raw_i = if ($b_lo == 0) 0 else $b_lo - 1
+								i = if (raw_i + 2 > m) m - 2 else raw_i
+								ka = match knots.get(i) {
+									Ok(k) => k
+									Err(OutOfBounds) => { p: p1, v: v1, y: y1 }
+								}
+								kb = match knots.get(i + 1) {
+									Ok(k) => k
+									Err(OutOfBounds) => { p: pm, v: vm, y: ym }
+								}
+								if u == ka.p {
+									ka.v
+								} else if u == kb.p {
+									kb.v
+								} else {
+									y = ka.y + (u - ka.p) * (kb.y - ka.y) / (kb.p - ka.p)
+									if (log_scale) Math.exp(y) else y
+								}
+							}
+						{ value: clamp_f64(val, lo, hi), state: next_state }
+					},
+				)
+			}
+		}
 
 	# --------------------------------------------------------------------------
 	# Weighted mixture of generators
@@ -1064,12 +1224,26 @@ Distributions :: [].{
 
 		cum = $cum
 		gens = $gens
+		last_idx = pos_count - 1
 
 		Ok(
 			|state| {
 				{ value: u, state: state2 } = open_f64(state)
-				idx = Core.upper_bound_f64(cum, u)
-				match gens.get(idx) {
+				var $b_lo = 0.U64
+				var $b_hi = last_idx
+				while $b_lo < $b_hi {
+					mid = $b_lo + ($b_hi - $b_lo) // 2
+					val = match cum.get(mid) {
+						Ok(v) => v
+						Err(OutOfBounds) => crash "Distributions.weighted: midpoint out of bounds"
+					}
+					if u < val {
+						$b_hi = mid
+					} else {
+						$b_lo = mid + 1
+					}
+				}
+				match gens.get($b_lo) {
 					Ok(gen) => gen(state2)
 					Err(OutOfBounds) => crash "Distributions.weighted: index out of bounds"
 				}
@@ -1109,16 +1283,6 @@ min_truncation_mass = 1e-12
 # Exact 2^64 boundary for guarding F64 -> U64 conversions.
 two_pow_64 : F64
 two_pow_64 = F64.from_bits(0x43f0_0000_0000_0000)
-
-# Smallest normal positive F64 (2^-1022) and scaling factors for subnormal sqrt.
-two_pow_neg_1022 : F64
-two_pow_neg_1022 = F64.from_bits(0x0010_0000_0000_0000)
-
-two_pow_54 : F64
-two_pow_54 = F64.from_bits(0x4350_0000_0000_0000)
-
-two_pow_neg_27 : F64
-two_pow_neg_27 = F64.from_bits(0x3e40_0000_0000_0000)
 
 # Maximum tabulated support size for discrete count distributions.
 count_cap : U64
@@ -1186,31 +1350,9 @@ f64_floor_to_u64 = |x|
 		x.to_u64_wrap()
 	}
 
-# Accurate square root for finite x >= 0 via bit-level initial guess + 6 Newton steps.
+# Hardware IEEE 754 square root for x > 0, returning 0.0 for x <= 0 or NaN.
 sqrt_pos : F64 -> F64
-sqrt_pos = |x| {
-	if !(x > 0.0) {
-		return 0.0
-	}
-	if !x.is_finite() {
-		return F64.infinity
-	}
-	(scaled, post_scale) =
-		if x < two_pow_neg_1022 {
-			(x * two_pow_54, two_pow_neg_27)
-		} else {
-			(x, 1.0)
-		}
-	bits = F64.to_bits(scaled)
-	var $y = F64.from_bits(bits.shr_zf_wrap(1).plus_wrap(0x1ff8_0000_0000_0000))
-	$y = 0.5 * ($y + scaled / $y)
-	$y = 0.5 * ($y + scaled / $y)
-	$y = 0.5 * ($y + scaled / $y)
-	$y = 0.5 * ($y + scaled / $y)
-	$y = 0.5 * ($y + scaled / $y)
-	$y = 0.5 * ($y + scaled / $y)
-	$y * post_scale
-}
+sqrt_pos = |x| if (x > 0.0) x.sqrt() else 0.0
 
 parse_bounds : Distributions.Bounds -> Try((F64, F64), [InvalidParams])
 parse_bounds = |bounds|
@@ -1236,15 +1378,175 @@ parse_bounds = |bounds|
 			}
 	}
 
-reverse_f64 : List(F64) -> List(F64)
-reverse_f64 = |xs| {
-	var $out = List.with_capacity(xs.len())
-	var $i = xs.len()
-	while $i > 0 {
-		$i = $i - 1
-		$out = $out.append(xs.get($i) ?? 0.0)
+# ==============================================================================
+# Compiled continuous distribution parameters
+# ==============================================================================
+
+CompiledNormal : [
+	NormalUnbounded({ mean : F64, std_dev : F64 }),
+	NormalUpperTail({ mean : F64, std_dev : F64, lo : F64, hi : F64, a : F64, tail_lo : F64, mass : F64 }),
+	NormalTruncated({ mean : F64, std_dev : F64, lo : F64, hi : F64, a : F64, f_lo : F64, mass : F64 }),
+]
+
+compile_normal : Distributions.NormalConfig -> Try(CompiledNormal, [InvalidParams, TruncationMassTooSmall])
+compile_normal = |{ mean, std_dev, bounds }| {
+	if !mean.is_finite() or !std_dev.is_finite() or !(std_dev > 0.0) {
+		return Err(InvalidParams)
 	}
-	$out
+	(lo, hi) = parse_bounds(bounds)?
+	if !lo.is_finite() and !hi.is_finite() {
+		return Ok(NormalUnbounded({ mean, std_dev }))
+	}
+	a = if (lo.is_finite()) (lo - mean) / std_dev else -(F64.infinity)
+	b = if (hi.is_finite()) (hi - mean) / std_dev else F64.infinity
+	mass = Math.phi_diff(a, b)
+	if !(mass >= min_truncation_mass) {
+		return Err(TruncationMassTooSmall)
+	}
+	if a > 0.0 {
+		tail_lo = if (b.is_finite()) Math.norm_cdf(0.0 - b) else 0.0
+		Ok(NormalUpperTail({ mean, std_dev, lo, hi, a, tail_lo, mass }))
+	} else {
+		f_lo = if (a.is_finite()) Math.norm_cdf(a) else 0.0
+		Ok(NormalTruncated({ mean, std_dev, lo, hi, a, f_lo, mass }))
+	}
+}
+
+CompiledLogNormal : [
+	LogNormalUnbounded({ mu : F64, sigma : F64 }),
+	LogNormalUpperTail({ mu : F64, sigma : F64, lo : F64, hi : F64, a : F64, tail_lo : F64, mass : F64 }),
+	LogNormalTruncated({ mu : F64, sigma : F64, lo : F64, hi : F64, a : F64, f_lo : F64, mass : F64 }),
+]
+
+compile_log_normal : Distributions.LogNormalConfig -> Try(CompiledLogNormal, [InvalidParams, TruncationMassTooSmall])
+compile_log_normal = |{ mu, sigma, bounds }| {
+	if !mu.is_finite() or !sigma.is_finite() or !(sigma > 0.0) {
+		return Err(InvalidParams)
+	}
+	(lo_raw, hi) = parse_bounds(bounds)?
+	if lo_raw <= 0.0 and !hi.is_finite() {
+		return Ok(LogNormalUnbounded({ mu, sigma }))
+	}
+	if !(hi > 0.0) {
+		return Err(TruncationMassTooSmall)
+	}
+	lo = max_f64(lo_raw, 0.0)
+	a = if (lo > 0.0) ((Math.ln(lo) ?? -(F64.infinity)) - mu) / sigma else -(F64.infinity)
+	b = if (hi.is_finite()) ((Math.ln(hi) ?? -(F64.infinity)) - mu) / sigma else F64.infinity
+	mass = Math.phi_diff(a, b)
+	if !(mass >= min_truncation_mass) {
+		return Err(TruncationMassTooSmall)
+	}
+	if a > 0.0 {
+		tail_lo = if (b.is_finite()) Math.norm_cdf(0.0 - b) else 0.0
+		Ok(LogNormalUpperTail({ mu, sigma, lo, hi, a, tail_lo, mass }))
+	} else {
+		f_lo = if (a.is_finite()) Math.norm_cdf(a) else 0.0
+		Ok(LogNormalTruncated({ mu, sigma, lo, hi, a, f_lo, mass }))
+	}
+}
+
+CompiledTriangular : [
+	TriUnbounded({ lo : F64, hi : F64, span : F64, fc : F64, rc : F64 }),
+	TriUpperTail({ hi : F64, span : F64, rc : F64, t_lo : F64, t_hi : F64, s_hi : F64, mass : F64 }),
+	TriTruncated({ lo : F64, hi : F64, span : F64, fc : F64, rc : F64, t_lo : F64, t_hi : F64, f_lo : F64, mass : F64 }),
+]
+
+compile_triangular_quantile : Distributions.TriangularConfig -> Try(CompiledTriangular, [InvalidParams, TruncationMassTooSmall])
+compile_triangular_quantile = |{ lo, hi, mode, bounds }| {
+	if !lo.is_finite() or !hi.is_finite() or !mode.is_finite() or !(lo < hi) or mode < lo or mode > hi {
+		return Err(InvalidParams)
+	}
+	span = hi - lo
+	if !span.is_finite() {
+		return Err(InvalidParams)
+	}
+	(b_lo, b_hi) = parse_bounds(bounds)?
+	t_lo = max_f64(lo, b_lo)
+	t_hi = min_f64(hi, b_hi)
+	if !(t_lo < t_hi) {
+		return Err(TruncationMassTooSmall)
+	}
+	left = mode - lo
+	right = hi - mode
+	fc = left / span
+	rc = right / span
+
+	if t_lo <= lo and t_hi >= hi {
+		return Ok(TriUnbounded({ lo, hi, span, fc, rc }))
+	}
+
+	if t_lo >= mode and right > 0.0 {
+		s_lo = ((hi - t_lo) / span) * ((hi - t_lo) / right)
+		s_hi = ((hi - t_hi) / span) * ((hi - t_hi) / right)
+		mass = s_lo - s_hi
+		if !(mass >= min_truncation_mass) {
+			return Err(TruncationMassTooSmall)
+		}
+		Ok(TriUpperTail({ hi, span, rc, t_lo, t_hi, s_hi, mass }))
+	} else {
+		f_lo = tri_cdf(t_lo, lo, hi, mode, span, left, right, fc)
+		f_hi = tri_cdf(t_hi, lo, hi, mode, span, left, right, fc)
+		mass = f_hi - f_lo
+		if !(mass >= min_truncation_mass) {
+			return Err(TruncationMassTooSmall)
+		}
+		Ok(TriTruncated({ lo, hi, span, fc, rc, t_lo, t_hi, f_lo, mass }))
+	}
+}
+
+CompiledPertQuantile : [
+	PertUpperTail({ hi : F64, span : F64, alpha : F64, beta_param : F64, log_beta : F64, t_lo : F64, t_hi : F64, s_lo : F64, s_hi : F64, tail_lo : F64, mass : F64 }),
+	PertLower({ lo : F64, span : F64, alpha : F64, beta_param : F64, log_beta : F64, t_lo : F64, t_hi : F64, u_lo : F64, u_hi : F64, f_lo : F64, mass : F64 }),
+]
+
+compile_pert_quantile : Distributions.PertConfig -> Try(CompiledPertQuantile, [InvalidParams, TruncationMassTooSmall])
+compile_pert_quantile = |{ lo, mode, hi, lambda, bounds }| {
+	if !lo.is_finite() or !mode.is_finite() or !hi.is_finite() or !lambda.is_finite() {
+		return Err(InvalidParams)
+	}
+	if !(lo < hi) or mode < lo or mode > hi or !(lambda > 0.0) {
+		return Err(InvalidParams)
+	}
+	span = hi - lo
+	if !span.is_finite() {
+		return Err(InvalidParams)
+	}
+	(b_lo, b_hi) = parse_bounds(bounds)?
+	t_lo = max_f64(lo, b_lo)
+	t_hi = min_f64(hi, b_hi)
+	if !(t_lo < t_hi) {
+		return Err(TruncationMassTooSmall)
+	}
+	alpha = 1.0 + lambda * ((mode - lo) / span)
+	beta_param = 1.0 + lambda * ((hi - mode) / span)
+	if !alpha.is_finite() or !beta_param.is_finite() {
+		return Err(InvalidParams)
+	}
+	u_lo = clamp_f64((t_lo - lo) / span, 0.0, 1.0)
+	u_hi = clamp_f64((t_hi - lo) / span, 0.0, 1.0)
+	log_beta = Math.lgamma(alpha) + Math.lgamma(beta_param) - Math.lgamma(alpha + beta_param)
+	split = (alpha + 1.0) / (alpha + beta_param + 2.0)
+
+	if u_lo > split {
+		s_lo = 1.0 - u_hi
+		s_hi = 1.0 - u_lo
+		tail_lo = Math.inc_beta(s_lo, beta_param, alpha)
+		tail_hi = Math.inc_beta(s_hi, beta_param, alpha)
+		mass = tail_hi - tail_lo
+		if !(mass >= min_truncation_mass) {
+			return Err(TruncationMassTooSmall)
+		}
+		Ok(PertUpperTail({ hi, span, alpha, beta_param, log_beta, t_lo, t_hi, s_lo, s_hi, tail_lo, mass }))
+	} else {
+		f_lo = Math.inc_beta(u_lo, alpha, beta_param)
+		f_hi = Math.inc_beta(u_hi, alpha, beta_param)
+		mass = f_hi - f_lo
+		if !(mass >= min_truncation_mass) {
+			return Err(TruncationMassTooSmall)
+		}
+		Ok(PertLower({ lo, span, alpha, beta_param, log_beta, t_lo, t_hi, u_lo, u_hi, f_lo, mass }))
+	}
 }
 
 # ==============================================================================
@@ -1267,61 +1569,71 @@ tri_cdf = |x, lo, hi, mode, span, left, right, fc|
 		1.0 - (d / span) * (d / right)
 	}
 
-# Marsaglia-Tsang (2000) Gamma(shape, 1.0) for shape >= 1.0.
-gamma_ge1 : Core.Generator(state, F64), F64 -> Core.Generator(state, F64)
-gamma_ge1 = |open_f64, shape| {
-	d = shape - (1.0 / 3.0)
-	c = 1.0 / sqrt_pos(9.0 * d)
-	|var $state| {
-		var $accepted = False
-		var $result = 0.0
-		while !$accepted {
-			{ value: u1, state: $state } = open_f64($state)
-			z = norm_inv_clamped(u1)
-			v0 = 1.0 + c * z
-			if v0 > 0.0 {
-				v = v0 * v0 * v0
-				{ value: u2, state: $state } = open_f64($state)
-				u = clamp_open(u2)
-				z2 = z * z
-				if u < 1.0 - 0.0331 * z2 * z2 {
+# Draw one Marsaglia-Tsang (2000) Gamma(shape, 1.0) variate for shape >= 1.0 using precomputed (d, c).
+draw_gamma_ge1 : Core.Generator(state, F64), state, F64, F64 -> { value : F64, state : state }
+draw_gamma_ge1 = |open_f64, var $state, d, c| {
+	var $accepted = False
+	var $result = 0.0
+	while !$accepted {
+		{ value: u1, state: $state } = open_f64($state)
+		z = norm_inv_clamped(u1)
+		v0 = 1.0 + c * z
+		if v0 > 0.0 {
+			v = v0 * v0 * v0
+			{ value: u2, state: $state } = open_f64($state)
+			u = clamp_open(u2)
+			z2 = z * z
+			if u < 1.0 - 0.0331 * z2 * z2 {
+				$result = d * v
+				$accepted = True
+			} else {
+				ln_u = Math.ln(u) ?? -(F64.infinity)
+				ln_v = Math.ln(v) ?? -(F64.infinity)
+				if ln_u < 0.5 * z2 + d * (1.0 - v + ln_v) {
 					$result = d * v
 					$accepted = True
-				} else {
-					ln_u = Math.ln(u) ?? -(F64.infinity)
-					ln_v = Math.ln(v) ?? -(F64.infinity)
-					if ln_u < 0.5 * z2 + d * (1.0 - v + ln_v) {
-						$result = d * v
-						$accepted = True
-					}
 				}
 			}
 		}
-		{ value: $result, state: $state }
 	}
+	{ value: $result, state: $state }
 }
 
-# Log of a unit-scale Gamma draw; avoids underflow for very small shape parameters.
-log_gamma_unit : Core.Generator(state, F64), F64 -> Core.Generator(state, F64)
-log_gamma_unit = |open_f64, shape|
-	if shape == 1.0 {
-		Core.map(
-			open_f64,
-			|u| {
-				e = 0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0)
-				Math.ln(e) ?? -(F64.infinity)
-			},
-		)
-	} else if shape > 1.0 {
-		Core.map(gamma_ge1(open_f64, shape), |g| Math.ln(g) ?? -(F64.infinity))
-	} else {
-		boost_gen = gamma_ge1(open_f64, shape + 1.0)
-		|state| {
-			{ value: g, state: state2 } = boost_gen(state)
-			{ value: u, state: state3 } = open_f64(state2)
-			lg = (Math.ln(g) ?? -(F64.infinity)) + (Math.ln(clamp_open(u)) ?? -(F64.infinity)) / shape
-			{ value: lg, state: state3 }
+# Draw one Beta(alpha, beta) variate for alpha >= 1.0 and beta >= 1.0.
+draw_beta_ge1 : Core.Generator(state, F64), state, F64, F64, F64, F64, F64, F64 -> { value : F64, state : state }
+draw_beta_ge1 = |open_f64, state, alpha, d1, c1, beta_param, d2, c2| {
+	{ value: g1, state: state2 } =
+		if alpha == 1.0 {
+			{ value: u, state: s } = open_f64(state)
+			{ value: 0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0), state: s }
+		} else {
+			draw_gamma_ge1(open_f64, state, d1, c1)
 		}
+	{ value: g2, state: state3 } =
+		if beta_param == 1.0 {
+			{ value: u, state: s } = open_f64(state2)
+			{ value: 0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0), state: s }
+		} else {
+			draw_gamma_ge1(open_f64, state2, d2, c2)
+		}
+	{ value: g1 / (g1 + g2), state: state3 }
+}
+
+# Draw the log of a unit-scale Gamma variate; avoids underflow for very small shape parameters.
+draw_log_gamma_unit : Core.Generator(state, F64), state, F64, F64, F64 -> { value : F64, state : state }
+draw_log_gamma_unit = |open_f64, state, shape, d, c|
+	if shape == 1.0 {
+		{ value: u, state: next_state } = open_f64(state)
+		e = 0.0 - (Math.log1p(0.0 - clamp_open(u)) ?? 0.0)
+		{ value: Math.ln(e) ?? -(F64.infinity), state: next_state }
+	} else if shape > 1.0 {
+		{ value: g, state: next_state } = draw_gamma_ge1(open_f64, state, d, c)
+		{ value: Math.ln(g) ?? -(F64.infinity), state: next_state }
+	} else {
+		{ value: g, state: state2 } = draw_gamma_ge1(open_f64, state, d, c)
+		{ value: u, state: state3 } = open_f64(state2)
+		lg = (Math.ln(g) ?? -(F64.infinity)) + (Math.ln(clamp_open(u)) ?? -(F64.infinity)) / shape
+		{ value: lg, state: state3 }
 	}
 
 # Beta(alpha, beta) on (0, 1); assumes alpha > 0, beta > 0 are finite.
@@ -1330,19 +1642,19 @@ beta_unit_gen = |open_f64, alpha, beta_param|
 	if alpha == 1.0 and beta_param == 1.0 {
 		open_f64
 	} else if alpha >= 1.0 and beta_param >= 1.0 {
-		g1_gen = if (alpha == 1.0) Distributions.standard_exponential(open_f64) else gamma_ge1(open_f64, alpha)
-		g2_gen = if (beta_param == 1.0) Distributions.standard_exponential(open_f64) else gamma_ge1(open_f64, beta_param)
-		|state| {
-			{ value: g1, state: state2 } = g1_gen(state)
-			{ value: g2, state: state3 } = g2_gen(state2)
-			{ value: g1 / (g1 + g2), state: state3 }
-		}
+		d1 = alpha - (1.0 / 3.0)
+		c1 = 1.0 / sqrt_pos(9.0 * d1)
+		d2 = beta_param - (1.0 / 3.0)
+		c2 = 1.0 / sqrt_pos(9.0 * d2)
+		|state| draw_beta_ge1(open_f64, state, alpha, d1, c1, beta_param, d2, c2)
 	} else {
-		lg1_gen = log_gamma_unit(open_f64, alpha)
-		lg2_gen = log_gamma_unit(open_f64, beta_param)
+		d1 = (if (alpha > 1.0) alpha else alpha + 1.0) - (1.0 / 3.0)
+		c1 = 1.0 / sqrt_pos(9.0 * d1)
+		d2 = (if (beta_param > 1.0) beta_param else beta_param + 1.0) - (1.0 / 3.0)
+		c2 = 1.0 / sqrt_pos(9.0 * d2)
 		|state| {
-			{ value: lg1, state: state2 } = lg1_gen(state)
-			{ value: lg2, state: state3 } = lg2_gen(state2)
+			{ value: lg1, state: state2 } = draw_log_gamma_unit(open_f64, state, alpha, d1, c1)
+			{ value: lg2, state: state3 } = draw_log_gamma_unit(open_f64, state2, beta_param, d2, c2)
 			val =
 				if lg1 >= lg2 {
 					1.0 / (1.0 + Math.exp(lg2 - lg1))
@@ -1499,14 +1811,38 @@ build_count_table = |family, lo, hi| {
 		}
 	}
 
-	n_low = start - $downs.len()
-	weights = reverse_f64($downs).append(1.0).concat($ups)
-	total = weights.fold(0.0, |acc, x| acc + x)
-	last = weights.len() - 1
-	var $cdf = List.with_capacity(weights.len())
+	downs_len = $downs.len()
+	ups_len = $ups.len()
+	n_low = start - downs_len
+	count = downs_len + 1 + ups_len
+	last = count - 1
+
+	var $total = 0.0
+	var $d = downs_len
+	while $d > 0 {
+		$d = $d - 1
+		$total = $total + ($downs.get($d) ?? 0.0)
+	}
+	$total = $total + 1.0
+	for x in $ups {
+		$total = $total + x
+	}
+	total = $total
+
+	var $cdf = List.with_capacity(count)
 	var $run = 0.0
 	var $i = 0.U64
-	for x in weights {
+	$d = downs_len
+	while $d > 0 {
+		$d = $d - 1
+		$run = $run + ($downs.get($d) ?? 0.0)
+		$cdf = $cdf.append(if ($i == last) 1.0 else min_f64($run / total, 1.0))
+		$i = $i + 1
+	}
+	$run = $run + 1.0
+	$cdf = $cdf.append(if ($i == last) 1.0 else min_f64($run / total, 1.0))
+	$i = $i + 1
+	for x in $ups {
 		$run = $run + x
 		$cdf = $cdf.append(if ($i == last) 1.0 else min_f64($run / total, 1.0))
 		$i = $i + 1
@@ -1515,16 +1851,31 @@ build_count_table = |family, lo, hi| {
 	Ok(Distributions.CountTable.({ lo, hi, n_low, cdf: $cdf }))
 }
 
-CompiledQuantiles : {
-	table : QuantileTable,
-	lo : F64,
-	hi : F64,
-	pm : F64,
-	ym : F64,
-	vm : F64,
-	tail_scale : F64,
-	upper_exp : Bool,
-}
+CompiledQuantiles : [
+	QuantilesUnbounded(QuantileTable),
+	QuantilesUpperExp(
+		{
+			lo : F64,
+			hi : F64,
+			pm : F64,
+			ym : F64,
+			s_u_1mp : F64,
+			log_scale : Bool,
+			surv_lo : F64,
+			surv_hi : F64,
+			mass : F64,
+		},
+	),
+	QuantilesTruncated(
+		{
+			table : QuantileTable,
+			lo : F64,
+			hi : F64,
+			f_lo : F64,
+			mass : F64,
+		},
+	),
+]
 
 compile_quantiles : Distributions.QuantilesConfig -> Try(CompiledQuantiles, [InvalidKnots, InvalidParams, InfiniteTailVariance, TruncationMassTooSmall])
 compile_quantiles = |{ knots, log_scale, tails, bounds }| {
@@ -1532,9 +1883,7 @@ compile_quantiles = |{ knots, log_scale, tails, bounds }| {
 	if m < 2 {
 		return Err(InvalidKnots)
 	}
-	var $ps = List.with_capacity(m)
-	var $vs = List.with_capacity(m)
-	var $ys = List.with_capacity(m)
+	var $compiled = List.with_capacity(m)
 	var $prev_p = 0.0
 	var $prev_v = 0.0
 	var $i = 0.U64
@@ -1551,144 +1900,172 @@ compile_quantiles = |{ knots, log_scale, tails, bounds }| {
 		if !y.is_finite() {
 			return Err(InvalidKnots)
 		}
-		$ps = $ps.append(p)
-		$vs = $vs.append(v)
-		$ys = $ys.append(y)
+		$compiled = $compiled.append({ p, v, y })
 		$prev_p = p
 		$prev_v = v
 		$i = $i + 1
 	}
 
-	p1 = $ps.first() ?? 0.5
-	p2 = $ps.get(1) ?? 0.5
-	y1 = $ys.first() ?? 0.0
-	y2 = $ys.get(1) ?? 0.0
-	pm = $ps.last() ?? 0.5
-	pm1 = $ps.get(m - 2) ?? 0.5
-	ym = $ys.last() ?? 0.0
-	ym1 = $ys.get(m - 2) ?? 0.0
+	k0 = $compiled.get(0) ?? { p: 0.5, v: 0.0, y: 0.0 }
+	k1 = $compiled.get(1) ?? { p: 0.5, v: 0.0, y: 0.0 }
+	km1 = $compiled.get(m - 2) ?? { p: 0.5, v: 0.0, y: 0.0 }
+	km = $compiled.get(m - 1) ?? { p: 0.5, v: 0.0, y: 0.0 }
 
-	s_l = (y2 - y1) / (p2 - p1)
-	s_u = (ym - ym1) / (pm - pm1)
+	p1 = k0.p
+	v1 = k0.v
+	y1 = k0.y
+	pm = km.p
+	vm = km.v
+	ym = km.y
+
+	s_l = (k1.y - y1) / (k1.p - p1)
+	s_u = (ym - km1.y) / (pm - km1.p)
 	if !(s_l > 0.0) or !(s_u > 0.0) or !s_l.is_finite() or !s_u.is_finite() {
 		return Err(InvalidKnots)
 	}
+	s_l_p1 = s_l * p1
+	s_u_1mp = s_u * (1.0 - pm)
 
 	(lo_raw, hi) = parse_bounds(bounds)?
 	if log_scale and tails == Exponential and !hi.is_finite() {
-		lam_u = 1.0 / (s_u * (1.0 - pm))
+		lam_u = 1.0 / s_u_1mp
 		if !(lam_u > 2.0) {
 			return Err(InfiniteTailVariance)
 		}
 	}
 
 	table : QuantileTable
-	table = { p: $ps, v: $vs, y: $ys, log_scale, tails, s_l, s_u }
+	table = {
+		knots: $compiled,
+		p1,
+		pm,
+		v1,
+		vm,
+		y1,
+		ym,
+		s_l,
+		s_u,
+		s_l_p1,
+		s_u_1mp,
+		log_scale,
+		tails,
+	}
 
 	if !lo_raw.is_finite() and !hi.is_finite() {
-		return Ok({
-			table,
-			lo: lo_raw,
-			hi,
-			pm,
-			ym,
-			vm: $vs.last() ?? 0.0,
-			tail_scale: s_u * (1.0 - pm),
-			upper_exp: False,
-		})
+		return Ok(QuantilesUnbounded(table))
 	}
 
 	if log_scale and !(hi > 0.0) {
 		return Err(TruncationMassTooSmall)
 	}
 	lo = if (log_scale) max_f64(lo_raw, 0.0) else lo_raw
-	vm = $vs.last() ?? 0.0
-	Ok({
-		table,
-		lo,
-		hi,
-		pm,
-		ym,
-		vm,
-		tail_scale: s_u * (1.0 - pm),
-		upper_exp: tails == Exponential and lo >= vm,
-	})
+	if tails == Exponential and lo >= vm {
+		surv_lo =
+			if lo == vm {
+				1.0 - pm
+			} else {
+				y_lo = if (log_scale) (Math.ln(lo) ?? -(F64.infinity)) else lo
+				(1.0 - pm) * Math.exp(0.0 - (y_lo - ym) / s_u_1mp)
+			}
+		surv_hi =
+			if !hi.is_finite() {
+				0.0
+			} else {
+				y_hi = if (log_scale) (Math.ln(hi) ?? -(F64.infinity)) else hi
+				(1.0 - pm) * Math.exp(0.0 - (y_hi - ym) / s_u_1mp)
+			}
+		mass = surv_lo - surv_hi
+		if !(mass >= min_truncation_mass) {
+			return Err(TruncationMassTooSmall)
+		}
+		Ok(QuantilesUpperExp({ lo, hi, pm, ym, s_u_1mp, log_scale, surv_lo, surv_hi, mass }))
+	} else {
+		f_lo = q_cdf(table, lo)
+		f_hi = q_cdf(table, hi)
+		mass = f_hi - f_lo
+		if !(mass >= min_truncation_mass) {
+			return Err(TruncationMassTooSmall)
+		}
+		Ok(QuantilesTruncated({ table, lo, hi, f_lo, mass }))
+	}
 }
 
 # ==============================================================================
 # Quantiles internals
 # ==============================================================================
 
+QuantileKnot : {
+	p : F64,
+	v : F64,
+	y : F64,
+}
+
 QuantileTable : {
-	p : List(F64),
-	v : List(F64),
-	y : List(F64),
-	log_scale : Bool,
-	tails : Distributions.TailMode,
+	knots : List(QuantileKnot),
+	p1 : F64,
+	pm : F64,
+	v1 : F64,
+	vm : F64,
+	y1 : F64,
+	ym : F64,
 	s_l : F64,
 	s_u : F64,
-}
-
-# First index k with xs[k] > val (or xs.len() when none).
-first_greater : List(F64), F64 -> U64
-first_greater = |xs, val| {
-	var $lo = 0.U64
-	var $hi = xs.len()
-	while $lo < $hi {
-		mid = $lo + ($hi - $lo) // 2
-		if (xs.get(mid) ?? 0.0) > val {
-			$hi = mid
-		} else {
-			$lo = mid + 1
-		}
-	}
-	$lo
-}
-
-# Segment index i in [0, m - 2] with xs[i] <= val <= xs[i + 1].
-segment_of : List(F64), F64 -> U64
-segment_of = |xs, val| {
-	m = xs.len()
-	k = first_greater(xs, val)
-	i = if (k == 0) 0 else k - 1
-	if (i + 2 > m) m - 2 else i
+	s_l_p1 : F64,
+	s_u_1mp : F64,
+	log_scale : Bool,
+	tails : Distributions.TailMode,
 }
 
 q_inv : QuantileTable, F64 -> F64
 q_inv = |t, u| {
-	p1 = t.p.first() ?? 0.5
-	pm = t.p.last() ?? 0.5
-	v1 = t.v.first() ?? 0.0
-	vm = t.v.last() ?? 0.0
-	y1 = t.y.first() ?? 0.0
-	ym = t.y.last() ?? 0.0
+	{ knots, p1, pm, v1, vm, y1, ym, s_l, s_u, s_l_p1, s_u_1mp, log_scale, tails } = t
 	if u < p1 {
 		y =
-			match t.tails {
-				Exponential => y1 + (Math.ln(u / p1) ?? -(F64.infinity)) * (t.s_l * p1)
-				Linear => y1 + (u - p1) * t.s_l
+			match tails {
+				Exponential => y1 + (Math.ln(u / p1) ?? -(F64.infinity)) * s_l_p1
+				Linear => y1 + (u - p1) * s_l
 			}
-		if (t.log_scale) Math.exp(y) else y
+		if (log_scale) Math.exp(y) else y
 	} else if u > pm {
 		y =
-			match t.tails {
-				Exponential => ym - (Math.ln((1.0 - u) / (1.0 - pm)) ?? -(F64.infinity)) * (t.s_u * (1.0 - pm))
-				Linear => ym + (u - pm) * t.s_u
+			match tails {
+				Exponential => ym - (Math.ln((1.0 - u) / (1.0 - pm)) ?? -(F64.infinity)) * s_u_1mp
+				Linear => ym + (u - pm) * s_u
 			}
-		if (t.log_scale) Math.exp(y) else y
+		if (log_scale) Math.exp(y) else y
 	} else {
-		i = segment_of(t.p, u)
-		pa = t.p.get(i) ?? p1
-		pb = t.p.get(i + 1) ?? pm
-		if u == pa {
-			t.v.get(i) ?? v1
-		} else if u == pb {
-			t.v.get(i + 1) ?? vm
+		m = knots.len()
+		var $b_lo = 0.U64
+		var $b_hi = m
+		while $b_lo < $b_hi {
+			mid = $b_lo + ($b_hi - $b_lo) // 2
+			kp = match knots.get(mid) {
+				Ok(k) => k.p
+				Err(OutOfBounds) => 0.0
+			}
+			if kp > u {
+				$b_hi = mid
+			} else {
+				$b_lo = mid + 1
+			}
+		}
+		raw_i = if ($b_lo == 0) 0 else $b_lo - 1
+		i = if (raw_i + 2 > m) m - 2 else raw_i
+		ka = match knots.get(i) {
+			Ok(k) => k
+			Err(OutOfBounds) => { p: p1, v: v1, y: y1 }
+		}
+		kb = match knots.get(i + 1) {
+			Ok(k) => k
+			Err(OutOfBounds) => { p: pm, v: vm, y: ym }
+		}
+		if u == ka.p {
+			ka.v
+		} else if u == kb.p {
+			kb.v
 		} else {
-			ya = t.y.get(i) ?? y1
-			yb = t.y.get(i + 1) ?? ym
-			y = ya + (u - pa) * (yb - ya) / (pb - pa)
-			if (t.log_scale) Math.exp(y) else y
+			y = ka.y + (u - ka.p) * (kb.y - ka.y) / (kb.p - ka.p)
+			if (log_scale) Math.exp(y) else y
 		}
 	}
 }
@@ -1704,44 +2081,57 @@ q_cdf = |t, x| {
 	if !x.is_finite() {
 		return 1.0
 	}
-	p1 = t.p.first() ?? 0.5
-	pm = t.p.last() ?? 0.5
-	v1 = t.v.first() ?? 0.0
-	vm = t.v.last() ?? 0.0
-	y1 = t.y.first() ?? 0.0
-	ym = t.y.last() ?? 0.0
+	{ knots, p1, pm, v1, vm, y1, ym, s_l, s_u, s_l_p1, s_u_1mp, log_scale, tails } = t
 
 	if x == v1 {
 		p1
 	} else if x == vm {
 		pm
 	} else if x < v1 {
-		y = if (t.log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
-		match t.tails {
-			Exponential => p1 * Math.exp((y - y1) / (t.s_l * p1))
-			Linear => max_f64(p1 + (y - y1) / t.s_l, 0.0)
+		y = if (log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
+		match tails {
+			Exponential => p1 * Math.exp((y - y1) / s_l_p1)
+			Linear => max_f64(p1 + (y - y1) / s_l, 0.0)
 		}
 	} else if x > vm {
-		y = if (t.log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
-		match t.tails {
-			Exponential => 1.0 - (1.0 - pm) * Math.exp(0.0 - (y - ym) / (t.s_u * (1.0 - pm)))
-			Linear => min_f64(pm + (y - ym) / t.s_u, 1.0)
+		y = if (log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
+		match tails {
+			Exponential => 1.0 - (1.0 - pm) * Math.exp(0.0 - (y - ym) / s_u_1mp)
+			Linear => min_f64(pm + (y - ym) / s_u, 1.0)
 		}
 	} else {
-		i = segment_of(t.v, x)
-		va = t.v.get(i) ?? v1
-		vb = t.v.get(i + 1) ?? vm
-		pa = t.p.get(i) ?? p1
-		pb = t.p.get(i + 1) ?? pm
-		if x == va {
-			pa
-		} else if x == vb {
-			pb
+		m = knots.len()
+		var $b_lo = 0.U64
+		var $b_hi = m
+		while $b_lo < $b_hi {
+			mid = $b_lo + ($b_hi - $b_lo) // 2
+			kv = match knots.get(mid) {
+				Ok(k) => k.v
+				Err(OutOfBounds) => 0.0
+			}
+			if kv > x {
+				$b_hi = mid
+			} else {
+				$b_lo = mid + 1
+			}
+		}
+		raw_i = if ($b_lo == 0) 0 else $b_lo - 1
+		i = if (raw_i + 2 > m) m - 2 else raw_i
+		ka = match knots.get(i) {
+			Ok(k) => k
+			Err(OutOfBounds) => { p: p1, v: v1, y: y1 }
+		}
+		kb = match knots.get(i + 1) {
+			Ok(k) => k
+			Err(OutOfBounds) => { p: pm, v: vm, y: ym }
+		}
+		if x == ka.v {
+			ka.p
+		} else if x == kb.v {
+			kb.p
 		} else {
-			y = if (t.log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
-			ya = t.y.get(i) ?? y1
-			yb = t.y.get(i + 1) ?? ym
-			clamp_f64(pa + (pb - pa) * (y - ya) / (yb - ya), pa, pb)
+			y = if (log_scale) (Math.ln(x) ?? -(F64.infinity)) else x
+			clamp_f64(ka.p + (kb.p - ka.p) * (y - ka.y) / (kb.y - ka.y), ka.p, kb.p)
 		}
 	}
 }
@@ -1788,13 +2178,19 @@ sample_mean_u64 = |gen, seed, count| {
 	$sum / count.to_f64()
 }
 
-## sqrt_pos matches exact values across normal and subnormal magnitudes.
+## sqrt_pos matches exact values across normal, subnormal, and non-positive magnitudes.
 expect {
 	d2 = abs_f64(sqrt_pos(2.0) - 1.4142135623730951)
 	d9 = abs_f64(sqrt_pos(9.0) - 3.0)
 	sub = F64.from_bits(0x0000_0000_0000_0004)
 	dsub = abs_f64(sqrt_pos(sub) * sqrt_pos(sub) - sub)
-	d2 < 1e-15 and d9 < 1e-15 and dsub < 1e-320 and sqrt_pos(0.0) == 0.0
+	d2 < 1e-15
+		and d9 < 1e-15
+		and dsub < 1e-320
+		and sqrt_pos(0.0) == 0.0
+		and sqrt_pos(-1.0) == 0.0
+		and sqrt_pos(F64.nan) == 0.0
+		and sqrt_pos(F64.infinity) == F64.infinity
 }
 
 ## standard_normal and standard_exponential match median and antithetic symmetry.
@@ -2042,4 +2438,68 @@ expect {
 		Err(_) => False
 	}
 	w_empty.is_err() and w_neg.is_err() and w_zero.is_err() and w_ok
+}
+
+## flattened generators match direct quantile / sample_u evaluators bit-for-bit.
+expect {
+	us = [0.01, 0.25, 0.5, 0.75, 0.99]
+	knots = [
+		{ p: 0.1, value: 180.0 },
+		{ p: 0.5, value: 420.0 },
+		{ p: 0.9, value: 900.0 },
+	]
+	norm_match = match (
+		Distributions.normal_quantile({ mean: 10.0, std_dev: 2.0, bounds: Between({ lo: 14.0, hi: 20.0 }) }),
+		Distributions.normal_quantile({ mean: 10.0, std_dev: 2.0, bounds: Below(12.0) }),
+	) {
+		(Ok(q1), Ok(q2)) =>
+			us.all(
+				|u|
+					match (
+						Distributions.normal(fixed_open(u), { mean: 10.0, std_dev: 2.0, bounds: Between({ lo: 14.0, hi: 20.0 }) }),
+						Distributions.normal(fixed_open(u), { mean: 10.0, std_dev: 2.0, bounds: Below(12.0) }),
+					) {
+						(Ok(g1), Ok(g2)) => g1(0).value == q1(u) and g2(0).value == q2(u)
+						_ => False
+					},
+			)
+		_ => False
+	}
+	tri_match = match Distributions.triangular_quantile({ lo: 0.0, hi: 10.0, mode: 3.0, bounds: Between({ lo: 7.0, hi: 9.0 }) }) {
+		Ok(q) =>
+			us.all(
+				|u|
+					match Distributions.triangular(fixed_open(u), { lo: 0.0, hi: 10.0, mode: 3.0, bounds: Between({ lo: 7.0, hi: 9.0 }) }) {
+						Ok(g) => g(0).value == q(u)
+						Err(_) => False
+					},
+			)
+		Err(_) => False
+	}
+	q_match = match (
+		Distributions.quantiles_quantile({ knots, log_scale: True, tails: Exponential }),
+		Distributions.quantiles_quantile({ knots, log_scale: True, tails: Exponential, bounds: Above(900.0) }),
+		Distributions.quantiles_quantile({ knots, log_scale: True, tails: Exponential, bounds: Between({ lo: 180.0, hi: 900.0 }) }),
+	) {
+		(Ok(q1), Ok(q2), Ok(q3)) =>
+			us.all(
+				|u|
+					match (
+						Distributions.quantiles(fixed_open(u), { knots, log_scale: True, tails: Exponential }),
+						Distributions.quantiles(fixed_open(u), { knots, log_scale: True, tails: Exponential, bounds: Above(900.0) }),
+						Distributions.quantiles(fixed_open(u), { knots, log_scale: True, tails: Exponential, bounds: Between({ lo: 180.0, hi: 900.0 }) }),
+					) {
+						(Ok(g1), Ok(g2), Ok(g3)) =>
+							g1(0).value == q1(u) and g2(0).value == q2(u) and g3(0).value == q3(u)
+						_ => False
+					},
+			)
+		_ => False
+	}
+	table_match = match Distributions.poisson_table({ lambda: 12.0 }) {
+		Ok(tbl) =>
+			us.all(|u| tbl.generator(fixed_open(u))(0).value == tbl.sample_u(u))
+		Err(_) => False
+	}
+	norm_match and tri_match and q_match and table_match
 }
