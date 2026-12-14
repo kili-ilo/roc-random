@@ -1,12 +1,12 @@
 ## Deterministic IEEE 754 binary64 elementary and special functions.
 ##
-## Exposed as `Advanced.Math` and used by the package's distribution samplers.
+## Exposed as `Random.Advanced.Math` and used by the package's distribution samplers.
 ## Every function is implemented in Roc with fixed polynomial coefficients and
 ## fixed range reductions so outputs match bit for bit across platforms without
 ## depending on host `libm`.
 ##
 ## ```roc
-## import rand.Advanced.Math
+## import rand.Random.Advanced.Math
 ##
 ## y = Math.ln(2.0)?
 ## z = Math.norm_inv_cdf(0.975)?

@@ -10,10 +10,10 @@
 ## ```
 ##
 ## Modes:
-## - `xoshiro SEED`: one `Advanced.Xoshiro.seed(SEED)` stream, 64-bit words.
+## - `xoshiro SEED`: one `Random.Advanced.Xoshiro.seed(SEED)` stream, 64-bit words.
 ## - `interleaved FIRST`: eight streams seeded FIRST..FIRST+7, one word from each
 ##   in turn. This checks that nearby seeds give unrelated streams.
-## - `pcg SEED`: `Advanced.Pcg.seed(SEED)`, 32-bit words, for comparison.
+## - `pcg SEED`: `Random.Advanced.Pcg.seed(SEED)`, 32-bit words, for comparison.
 ##
 ## Words are written little-endian. Runs until stdout is closed.
 app [main!] {
@@ -23,8 +23,8 @@ app [main!] {
 
 import pf.OsStr
 import pf.Stdout
-import rand.Advanced.Pcg
-import rand.Advanced.Xoshiro
+import rand.Random.Advanced.Pcg
+import rand.Random.Advanced.Xoshiro
 
 # 64 KiB per write
 words_per_chunk : U64

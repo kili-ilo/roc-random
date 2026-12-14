@@ -1,4 +1,3 @@
-import rand.Advanced
 import rand.Random
 import star.Fuzz
 import star.Model
@@ -109,7 +108,7 @@ check_block_differential = |input| {
 	key = (input.k0, input.k1)
 	ctr = (input.c0, input.c1, input.c2, input.c3)
 
-	actual = Advanced.Philox.block(key, ctr)
+	actual = Random.Advanced.Philox.block(key, ctr)
 	expected = ref_philox_block(key, ctr)
 
 	if actual != expected {
@@ -118,22 +117,22 @@ check_block_differential = |input| {
 
 	# Single-bit flip sensitivity across key and counter lanes
 	bit = (1.U64).shl_wrap(input.flip_bit % 64)
-	if Advanced.Philox.block((input.k0.bitwise_xor(bit), input.k1), ctr) == actual {
+	if Random.Advanced.Philox.block((input.k0.bitwise_xor(bit), input.k1), ctr) == actual {
 		crash "Philox.block collided after flipping a bit in k0"
 	}
-	if Advanced.Philox.block((input.k0, input.k1.bitwise_xor(bit)), ctr) == actual {
+	if Random.Advanced.Philox.block((input.k0, input.k1.bitwise_xor(bit)), ctr) == actual {
 		crash "Philox.block collided after flipping a bit in k1"
 	}
-	if Advanced.Philox.block(key, (input.c0.bitwise_xor(bit), input.c1, input.c2, input.c3)) == actual {
+	if Random.Advanced.Philox.block(key, (input.c0.bitwise_xor(bit), input.c1, input.c2, input.c3)) == actual {
 		crash "Philox.block collided after flipping a bit in c0"
 	}
-	if Advanced.Philox.block(key, (input.c0, input.c1.bitwise_xor(bit), input.c2, input.c3)) == actual {
+	if Random.Advanced.Philox.block(key, (input.c0, input.c1.bitwise_xor(bit), input.c2, input.c3)) == actual {
 		crash "Philox.block collided after flipping a bit in c1"
 	}
-	if Advanced.Philox.block(key, (input.c0, input.c1, input.c2.bitwise_xor(bit), input.c3)) == actual {
+	if Random.Advanced.Philox.block(key, (input.c0, input.c1, input.c2.bitwise_xor(bit), input.c3)) == actual {
 		crash "Philox.block collided after flipping a bit in c2"
 	}
-	if Advanced.Philox.block(key, (input.c0, input.c1, input.c2, input.c3.bitwise_xor(bit))) == actual {
+	if Random.Advanced.Philox.block(key, (input.c0, input.c1, input.c2, input.c3.bitwise_xor(bit))) == actual {
 		crash "Philox.block collided after flipping a bit in c3"
 	}
 
@@ -188,7 +187,7 @@ Event := [StepU64, Seek1, Seek4, Seek5, NextStream].{
 }
 
 ModelState := {
-	state : Advanced.Philox.State,
+	state : Random.Advanced.Philox.State,
 	stream : U64,
 	step : U64,
 }.{
@@ -199,22 +198,22 @@ ModelState := {
 model_seed : U64
 model_seed = 7
 
-step_n : Advanced.Philox.State, U64 -> Advanced.Philox.State
+step_n : Random.Advanced.Philox.State, U64 -> Random.Advanced.Philox.State
 step_n = |initial, count| {
 	var $s = initial
 	for _ in 0.U64..<count {
-		$s = Advanced.Philox.u64($s).state
+		$s = Random.Advanced.Philox.u64($s).state
 	}
 	$s
 }
 
-canonical_state : U64, U64 -> Advanced.Philox.State
+canonical_state : U64, U64 -> Random.Advanced.Philox.State
 canonical_state = |stream, step|
-	step_n(Advanced.Philox.seed_stream(model_seed, stream), step)
+	step_n(Random.Advanced.Philox.seed_stream(model_seed, stream), step)
 
 machine : Model.Machine(ModelState, Event)
 machine = {
-	init: ModelState.{ state: Advanced.Philox.seed(model_seed), stream: 0, step: 0 },
+	init: ModelState.{ state: Random.Advanced.Philox.seed(model_seed), stream: 0, step: 0 },
 	enabled: |ModelState.({ stream, step, .. })| {
 		var $events = []
 		if step <= 8 {
@@ -233,7 +232,7 @@ machine = {
 	},
 	step: |ModelState.({ state, stream, step }), event|
 		match event {
-			StepU64 => ModelState.{ state: Advanced.Philox.u64(state).state, stream, step: step + 1 }
+			StepU64 => ModelState.{ state: Random.Advanced.Philox.u64(state).state, stream, step: step + 1 }
 			Seek1 => ModelState.{ state: state.seek(1), stream, step: step + 1 }
 			Seek4 => ModelState.{ state: state.seek(4), stream, step: step + 4 }
 			Seek5 => ModelState.{ state: state.seek(5), stream, step: step + 5 }
@@ -262,7 +261,7 @@ machine = {
 		),
 		Model.always(
 			"u64 step always advances state",
-			|ModelState.({ state, .. })| Advanced.Philox.u64(state).state != state,
+			|ModelState.({ state, .. })| Random.Advanced.Philox.u64(state).state != state,
 		),
 		Model.sometimes(
 			"crosses two 4-word block boundaries on stream 2",
@@ -311,14 +310,14 @@ weyl_step_bijective_target = Solve.prove_target({
 	},
 })
 
-## Random123 known-answer vectors match both Advanced.Philox.block and the schoolbook reference.
+## Random123 known-answer vectors match both Random.Advanced.Philox.block and the schoolbook reference.
 expect {
-	z = Advanced.Philox.block((0, 0), (0, 0, 0, 0))
-	o = Advanced.Philox.block(
+	z = Random.Advanced.Philox.block((0, 0), (0, 0, 0, 0))
+	o = Random.Advanced.Philox.block(
 		(U64.highest, U64.highest),
 		(U64.highest, U64.highest, U64.highest, U64.highest),
 	)
-	p = Advanced.Philox.block(
+	p = Random.Advanced.Philox.block(
 		(0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6c),
 		(0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344, 0xa409_3822_299f_31d0, 0x082e_fa98_ec4e_6c89),
 	)

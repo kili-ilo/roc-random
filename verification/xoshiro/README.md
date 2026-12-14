@@ -1,6 +1,6 @@
 # Evidence for the `Xoshiro` generator
 
-This folder holds the external reference-comparison and PractRand verification tools for `Advanced.Xoshiro` (`package/Xoshiro.roc`), and their results. These live outside `ci/` and are run locally on demand; known-answer vectors are embedded directly in `package/Xoshiro.roc` and run under `roc test package/main.roc`.
+This folder holds the external reference-comparison and PractRand verification tools for `Random.Advanced.Xoshiro` (`package/Xoshiro.roc`), and their results. These live outside `ci/` and are run locally on demand; known-answer vectors are embedded directly in `package/Xoshiro.roc` and run under `roc test package/main.roc`.
 
 | File | What it does |
 | --- | --- |

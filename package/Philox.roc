@@ -2,7 +2,7 @@ import Core
 
 ## Philox-4x64-10 counter-based PRNG, seeding, and generators.
 ##
-## Exposed as `Advanced.Philox`. Philox-4x64-10 uses a 128-bit key and 256-bit
+## Exposed as `Random.Advanced.Philox`. Philox-4x64-10 uses a 128-bit key and 256-bit
 ## counter (period 2^258 64-bit outputs), evaluating 10 Feistel-like rounds per
 ## 4-word block.
 ##
@@ -12,7 +12,7 @@ import Core
 ## of 2^194 outputs each.
 ##
 ## ```roc
-## import rand.Advanced.Philox
+## import rand.Random.Advanced.Philox
 ##
 ## state = Philox.seed(42).seek(1_000_000)
 ## { value, .. } = Philox.step(state, Philox.u64)
@@ -328,7 +328,7 @@ Philox :: [].{
 	## `Generator` for an `F64` strictly inside `(0.0, 1.0)` on the exact
 	## midpoints `[2^-53, 1 - 2^-53]`.
 	##
-	## Pass this to `Advanced.Distributions.*` to sample non-uniform
+	## Pass this to `Random.Advanced.Distributions.*` to sample non-uniform
 	## distributions directly on `Philox.State`.
 	unit_open_f64 : Generator(F64)
 	unit_open_f64 = |state| {

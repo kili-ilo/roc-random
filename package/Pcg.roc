@@ -2,13 +2,13 @@ import Core
 
 ## PCG RXS-M-XS 32/32 algorithms, seeding, and generators.
 ##
-## Exposed as `Advanced.Pcg`. Most code should start with `Random` (which
-## defaults to xoshiro256++). Use `Advanced.Pcg` directly when you need 32-bit
+## Exposed as `Random.Advanced.Pcg`. Most code should start with `Random` (which
+## defaults to xoshiro256++). Use `Random.Advanced.Pcg` directly when you need 32-bit
 ## state, `fast_forward` / `rewind`, explicit `seed_variant` sequence IDs, or
 ## bit-exact parity with `pcg-c`.
 ##
 ## ```roc
-## import rand.Advanced.Pcg
+## import rand.Random.Advanced.Pcg
 ##
 ## first = Pcg.list(Pcg.u32, 3)(Pcg.seed(42))
 ## replay = Pcg.list(Pcg.u32, 3)(first.state.rewind(3))
@@ -279,7 +279,7 @@ Pcg :: [].{
 	## `Generator` for an `F64` strictly inside `(0.0, 1.0)` on the exact
 	## midpoints `[2^-53, 1 - 2^-53]`.
 	##
-	## Pass this to `Advanced.Distributions.*` to sample non-uniform
+	## Pass this to `Random.Advanced.Distributions.*` to sample non-uniform
 	## distributions directly on `Pcg.State`.
 	unit_open_f64 : Generator(F64)
 	unit_open_f64 = |state| {

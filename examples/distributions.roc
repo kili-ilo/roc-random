@@ -3,12 +3,12 @@ app [main!] {
 	roc: "0.1.0",
 }
 
-import rand.Advanced.Distributions
 import rand.Random
+import rand.Random.Advanced.Distributions
 
 # Everyday distributions live directly on `Random`.
 # Specialized distributions (`pert`, `neg_bin`, `quantiles`), compiled count
-# tables, and direct CDF/quantile evaluators live on `Advanced.Distributions`.
+# tables, and direct CDF/quantile evaluators live on `Random.Advanced.Distributions`.
 main! = |_args| {
 	state = Random.init({ seed: 2026 })
 

@@ -1,6 +1,6 @@
 app [main!] { rand: "../../package/main.roc" }
 
-import rand.Advanced.Xoshiro
+import rand.Random.Advanced.Xoshiro
 
 # Prints the same lines as reference.c (except the one built from a raw state,
 # which is covered by `package/Xoshiro.roc`'s own tests), so check_reference.sh can diff them.

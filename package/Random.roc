@@ -1,5 +1,6 @@
 import Core
 import Distributions
+import Math
 import Pcg
 import Philox
 import Xoshiro
@@ -26,13 +27,66 @@ import Xoshiro
 ## ```
 ##
 ## Set `algorithm` to `Pcg` or `Philox` in `Random.init` to switch backing
-## PRNGs through this API. Import `Advanced` for direct PRNG engines
-## (`Advanced.Xoshiro`, `Advanced.Pcg`, `Advanced.Philox`), specialized and
-## generic distributions or CDF/quantile evaluators (`Advanced.Distributions`),
-## and deterministic binary64 math helpers (`Advanced.Math`).
+## PRNGs through this API. Use `Random.Advanced` for direct PRNG engines
+## (`Random.Advanced.Xoshiro`, `Random.Advanced.Pcg`, `Random.Advanced.Philox`),
+## specialized and generic distributions or CDF/quantile evaluators
+## (`Random.Advanced.Distributions`), and deterministic binary64 math helpers
+## (`Random.Advanced.Math`).
 ##
 ## Not cryptographically secure. Do not use for keys, tokens, or secrets.
 Random :: [].{
+
+	## Direct access to PRNG algorithms, generic/low-level distributions, and math helpers.
+	##
+	## Most callers only need `Random`, which defaults to xoshiro256++ and exposes
+	## the everyday distributions directly. Use `Random.Advanced` when you need
+	## algorithm-specific PRNG operations, zero dispatch overhead on `State`,
+	## specialized distributions (`pert`, `neg_bin`, `quantiles`), custom uniform
+	## sources, compiled `CountTable`s, direct CDF/quantile evaluators, or the
+	## deterministic binary64 special functions:
+	##
+	## - `Random.Advanced.Xoshiro`: 256-bit xoshiro256++ with `jump` (2^128 steps),
+	##   `long_jump` (2^192 steps), and bit-exact parity with Rust's `rand_xoshiro`.
+	## - `Random.Advanced.Pcg`: 32-bit PCG RXS-M-XS 32/32 with `seed_variant`,
+	##   `fast_forward`, `rewind`, and bit-exact parity with `pcg-c`.
+	## - `Random.Advanced.Philox`: counter-based Philox-4x64-10 (128-bit key,
+	##   256-bit counter) with O(1) `seek`, raw `block` evaluation, and bit-exact
+	##   parity with Random123 / NumPy `Philox`.
+	## - `Random.Advanced.Distributions`: generic distributions over any
+	##   open-interval uniform generator (`unit_open_f64`), specialized
+	##   distributions (`pert`, `neg_bin`, `quantiles`), compiled `CountTable`s,
+	##   and direct `*_quantile` / `*_cdf` evaluators.
+	## - `Random.Advanced.Math`: deterministic binary64 `ln`, `exp`, `expm1`,
+	##   `log1p`, `norm_cdf`, `phi_diff`, `norm_inv_cdf`, `lgamma`, and `inc_beta`.
+	##
+	## ```roc
+	## import rand.Random
+	##
+	## state = Random.Advanced.Xoshiro.seed(42).jump()
+	## est = Random.Advanced.Distributions.pert(
+	##     Random.Advanced.Xoshiro.unit_open_f64,
+	##     { lo: 2.0, mode: 4.0, hi: 12.0 },
+	## )?
+	## { value, .. } = Random.Advanced.Xoshiro.step(state, est)
+	## p = Random.Advanced.Math.norm_cdf(1.96)
+	## ```
+	Advanced :: [].{
+
+		## xoshiro256++ generator (`Random.Advanced.Xoshiro`).
+		Xoshiro : Xoshiro
+
+		## PCG RXS-M-XS 32/32 generator (`Random.Advanced.Pcg`).
+		Pcg : Pcg
+
+		## Counter-based Philox-4x64-10 generator (`Random.Advanced.Philox`).
+		Philox : Philox
+
+		## Generic distributions, compiled count tables, and CDF/quantile evaluators (`Random.Advanced.Distributions`).
+		Distributions : Distributions
+
+		## Deterministic binary64 elementary and special functions (`Random.Advanced.Math`).
+		Math : Math
+	}
 
 	## A generator that produces pseudorandom `value`s from a `Random.State`.
 	##
@@ -120,9 +174,9 @@ Random :: [].{
 
 		## Advance to an independent stream derived from this state.
 		##
-		## For `Xoshiro`, jumps 2^128 steps ahead (`Advanced.Xoshiro.State.jump`).
+		## For `Xoshiro`, jumps 2^128 steps ahead (`Random.Advanced.Xoshiro.State.jump`).
 		## For `Pcg`, derives a distinct PCG stream variant.
-		## For `Philox`, increments the stream counter lane (`Advanced.Philox.State.next_stream`).
+		## For `Philox`, increments the stream counter lane (`Random.Advanced.Philox.State.next_stream`).
 		next_stream : State -> State
 		next_stream = |State.(inner)|
 			match inner {
@@ -146,7 +200,7 @@ Random :: [].{
 	## Initialize a `Random.State` from a `Config` record.
 	##
 	## With `stream: 0` (the default), each algorithm matches its direct
-	## `Advanced.*` constructor bit for bit.
+	## `Random.Advanced.*` constructor bit for bit.
 	init : Config -> State
 	init = |{ seed, algorithm, stream }|
 		match algorithm {
@@ -166,15 +220,15 @@ Random :: [].{
 			Philox => State.(Philox(Philox.seed_stream(seed, stream)))
 		}
 
-	## Wrap an `Advanced.Xoshiro.State` into a `Random.State`.
+	## Wrap a `Random.Advanced.Xoshiro.State` into a `Random.State`.
 	from_xoshiro : Xoshiro.State -> State
 	from_xoshiro = |state| State.(Xoshiro(state))
 
-	## Wrap an `Advanced.Pcg.State` into a `Random.State`.
+	## Wrap a `Random.Advanced.Pcg.State` into a `Random.State`.
 	from_pcg : Pcg.State -> State
 	from_pcg = |state| State.(Pcg(state))
 
-	## Wrap an `Advanced.Philox.State` into a `Random.State`.
+	## Wrap a `Random.Advanced.Philox.State` into a `Random.State`.
 	from_philox : Philox.State -> State
 	from_philox = |state| State.(Philox(state))
 

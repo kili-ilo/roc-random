@@ -1,4 +1,3 @@
-import rand.Advanced
 import rand.Random
 import star.Bench
 import star.Target
@@ -93,7 +92,7 @@ advanced_xoshiro_u64_workload = Bench.workload({
 	name: "advanced-xoshiro-u64-list",
 	cases: [250, 500, 1000, 2000, 4000],
 	setup: |n| n,
-	run: |n| Advanced.Xoshiro.step(Advanced.Xoshiro.seed(42), Advanced.Xoshiro.list(Advanced.Xoshiro.u64, n)).value,
+	run: |n| Random.Advanced.Xoshiro.step(Random.Advanced.Xoshiro.seed(42), Random.Advanced.Xoshiro.list(Random.Advanced.Xoshiro.u64, n)).value,
 	max_growth: Linear,
 })
 
@@ -102,7 +101,7 @@ advanced_pcg_u32_workload = Bench.workload({
 	name: "advanced-pcg-u32-list",
 	cases: [250, 500, 1000, 2000, 4000],
 	setup: |n| n,
-	run: |n| Advanced.Pcg.step(Advanced.Pcg.seed(42), Advanced.Pcg.list(Advanced.Pcg.u32, n)).value,
+	run: |n| Random.Advanced.Pcg.step(Random.Advanced.Pcg.seed(42), Random.Advanced.Pcg.list(Random.Advanced.Pcg.u32, n)).value,
 	max_growth: Linear,
 })
 
@@ -111,7 +110,7 @@ advanced_philox_u64_workload = Bench.workload({
 	name: "advanced-philox-u64-list",
 	cases: [250, 500, 1000, 2000, 4000],
 	setup: |n| n,
-	run: |n| Advanced.Philox.step(Advanced.Philox.seed(42), Advanced.Philox.list(Advanced.Philox.u64, n)).value,
+	run: |n| Random.Advanced.Philox.step(Random.Advanced.Philox.seed(42), Random.Advanced.Philox.list(Random.Advanced.Philox.u64, n)).value,
 	max_growth: Linear,
 })
 
@@ -154,8 +153,8 @@ advanced_distributions_xoshiro_normal_workload : Target
 advanced_distributions_xoshiro_normal_workload = Bench.workload({
 	name: "advanced-distributions-xoshiro-normal-list",
 	cases: [200, 400, 800, 1600],
-	setup: |n| { n, gen: unwrap_bench_gen(Advanced.Distributions.normal(Advanced.Xoshiro.unit_open_f64, { mean: 10.0, std_dev: 2.0 })) },
-	run: |{ n, gen }| Advanced.Xoshiro.step(Advanced.Xoshiro.seed(42), Advanced.Xoshiro.list(gen, n)).value,
+	setup: |n| { n, gen: unwrap_bench_gen(Random.Advanced.Distributions.normal(Random.Advanced.Xoshiro.unit_open_f64, { mean: 10.0, std_dev: 2.0 })) },
+	run: |{ n, gen }| Random.Advanced.Xoshiro.step(Random.Advanced.Xoshiro.seed(42), Random.Advanced.Xoshiro.list(gen, n)).value,
 	measure: Bench.input(|{ n, .. }| { count: n }),
 	max_growth: Linear,
 })
@@ -222,7 +221,7 @@ advanced_distributions_quantiles_workload = Bench.workload({
 			{ p: 0.75, value: 8.0 },
 			{ p: 0.9, value: 14.0 },
 		]
-		{ n, gen: unwrap_bench_gen(Advanced.Distributions.quantiles(Random.unit_open_f64, { knots, tails: Exponential })) }
+		{ n, gen: unwrap_bench_gen(Random.Advanced.Distributions.quantiles(Random.unit_open_f64, { knots, tails: Exponential })) }
 	},
 	run: |{ n, gen }| Random.step(Random.init({ seed: 42 }), Random.list(gen, n)).value,
 	measure: Bench.input(|{ n, .. }| { count: n }),
@@ -274,12 +273,12 @@ random_bool_scenario = Bench.scenario({
 advanced_xoshiro_bool_scenario : Target
 advanced_xoshiro_bool_scenario = Bench.scenario({
 	name: "advanced-xoshiro-bool-10k",
-	setup: || Advanced.Xoshiro.seed(42),
+	setup: || Random.Advanced.Xoshiro.seed(42),
 	run: |initial| {
 		var $state = initial
 		var $trues = 0.U64
 		for _ in 0.U64..<10_000 {
-			{ value, state: $state } = Advanced.Xoshiro.bool($state)
+			{ value, state: $state } = Random.Advanced.Xoshiro.bool($state)
 			if value {
 				$trues = $trues + 1
 			}

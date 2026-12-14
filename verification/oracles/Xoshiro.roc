@@ -1,4 +1,3 @@
-import rand.Advanced
 import rand.Random
 import star.Model
 import star.Solve
@@ -22,7 +21,7 @@ Event := [StepU64, Jump, LongJump].{
 }
 
 ModelState := {
-	state : Advanced.Xoshiro.State,
+	state : Random.Advanced.Xoshiro.State,
 	steps : U64,
 	jumps : U64,
 	long_jumps : U64,
@@ -31,14 +30,14 @@ ModelState := {
 	to_hash : _
 }
 
-origin : Advanced.Xoshiro.State
-origin = Advanced.Xoshiro.seed(7)
+origin : Random.Advanced.Xoshiro.State
+origin = Random.Advanced.Xoshiro.seed(7)
 
-canonical_state : U64, U64, U64 -> Advanced.Xoshiro.State
+canonical_state : U64, U64, U64 -> Random.Advanced.Xoshiro.State
 canonical_state = |steps, jumps, long_jumps| {
 	var $s = origin
 	for _ in 0.U64..<steps {
-		$s = Advanced.Xoshiro.u64($s).state
+		$s = Random.Advanced.Xoshiro.u64($s).state
 	}
 	for _ in 0.U64..<jumps {
 		$s = $s.jump()
@@ -67,7 +66,7 @@ machine = {
 	},
 	step: |ModelState.({ state, steps, jumps, long_jumps }), event|
 		match event {
-			StepU64 => ModelState.{ state: Advanced.Xoshiro.u64(state).state, steps: steps + 1, jumps, long_jumps }
+			StepU64 => ModelState.{ state: Random.Advanced.Xoshiro.u64(state).state, steps: steps + 1, jumps, long_jumps }
 			Jump => ModelState.{ state: state.jump(), steps, jumps: jumps + 1, long_jumps }
 			LongJump => ModelState.{ state: state.long_jump(), steps, jumps, long_jumps: long_jumps + 1 }
 		},
@@ -77,13 +76,13 @@ machine = {
 			|ModelState.({ state, steps, jumps, long_jumps })| state == canonical_state(steps, jumps, long_jumps),
 		),
 		Model.always(
-			"Random.State.next_stream matches Advanced.Xoshiro.State.jump",
+			"Random.State.next_stream matches Random.Advanced.Xoshiro.State.jump",
 			|ModelState.({ state, .. })|
 				Random.from_xoshiro(state).next_stream() == Random.from_xoshiro(state.jump()),
 		),
 		Model.always(
 			"state advances on step (never stuck in absorbing zero state)",
-			|ModelState.({ state, .. })| Advanced.Xoshiro.u64(state).state != state,
+			|ModelState.({ state, .. })| Random.Advanced.Xoshiro.u64(state).state != state,
 		),
 		Model.sometimes(
 			"reaches every coordinate (2 steps, 2 jumps, 2 long_jumps)",

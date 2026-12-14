@@ -1,4 +1,3 @@
-import rand.Advanced
 import rand.Random
 import star.Fuzz
 import star.Star
@@ -487,61 +486,61 @@ parity_input_gen = {
 
 check_parity_and_allocs! : ParityInput => Fuzz.Outcome
 check_parity_and_allocs! = |input| {
-	# Xoshiro front door matches Advanced.Xoshiro bit for bit when stream == 0
+	# Xoshiro front door matches Random.Advanced.Xoshiro bit for bit when stream == 0
 	r_x = Random.init({ seed: input.seed })
-	a_x = Advanced.Xoshiro.seed(input.seed)
+	a_x = Random.Advanced.Xoshiro.seed(input.seed)
 
-	if Random.step(r_x, Random.u64).value != Advanced.Xoshiro.step(a_x, Advanced.Xoshiro.u64).value {
-		crash "Random default u64 disagreed with Advanced.Xoshiro"
+	if Random.step(r_x, Random.u64).value != Random.Advanced.Xoshiro.step(a_x, Random.Advanced.Xoshiro.u64).value {
+		crash "Random default u64 disagreed with Random.Advanced.Xoshiro"
 	}
-	if Random.step(r_x, Random.u32).value != Advanced.Xoshiro.step(a_x, Advanced.Xoshiro.u32).value {
-		crash "Random default u32 disagreed with Advanced.Xoshiro"
+	if Random.step(r_x, Random.u32).value != Random.Advanced.Xoshiro.step(a_x, Random.Advanced.Xoshiro.u32).value {
+		crash "Random default u32 disagreed with Random.Advanced.Xoshiro"
 	}
-	if Random.step(r_x, Random.bool).value != Advanced.Xoshiro.step(a_x, Advanced.Xoshiro.bool).value {
-		crash "Random default bool disagreed with Advanced.Xoshiro"
+	if Random.step(r_x, Random.bool).value != Random.Advanced.Xoshiro.step(a_x, Random.Advanced.Xoshiro.bool).value {
+		crash "Random default bool disagreed with Random.Advanced.Xoshiro"
 	}
-	if Random.step(r_x, Random.bounded_u64(1, 1000)).value != Advanced.Xoshiro.step(a_x, Advanced.Xoshiro.bounded_u64(1, 1000)).value {
-		crash "Random default bounded_u64 disagreed with Advanced.Xoshiro"
+	if Random.step(r_x, Random.bounded_u64(1, 1000)).value != Random.Advanced.Xoshiro.step(a_x, Random.Advanced.Xoshiro.bounded_u64(1, 1000)).value {
+		crash "Random default bounded_u64 disagreed with Random.Advanced.Xoshiro"
 	}
-	if F64.to_bits(Random.step(r_x, Random.f64(0.0, 1.0)).value) != F64.to_bits(Advanced.Xoshiro.step(a_x, Advanced.Xoshiro.f64(0.0, 1.0)).value) {
-		crash "Random default f64 disagreed with Advanced.Xoshiro"
+	if F64.to_bits(Random.step(r_x, Random.f64(0.0, 1.0)).value) != F64.to_bits(Random.Advanced.Xoshiro.step(a_x, Random.Advanced.Xoshiro.f64(0.0, 1.0)).value) {
+		crash "Random default f64 disagreed with Random.Advanced.Xoshiro"
 	}
 
-	# Pcg front door matches Advanced.Pcg bit for bit when stream == 0
+	# Pcg front door matches Random.Advanced.Pcg bit for bit when stream == 0
 	r_p = Random.init({ seed: input.seed, algorithm: Pcg })
-	a_p = Advanced.Pcg.seed(input.seed.to_u32_wrap())
+	a_p = Random.Advanced.Pcg.seed(input.seed.to_u32_wrap())
 
-	if Random.step(r_p, Random.u32).value != Advanced.Pcg.step(a_p, Advanced.Pcg.u32).value {
-		crash "Random Pcg u32 disagreed with Advanced.Pcg"
+	if Random.step(r_p, Random.u32).value != Random.Advanced.Pcg.step(a_p, Random.Advanced.Pcg.u32).value {
+		crash "Random Pcg u32 disagreed with Random.Advanced.Pcg"
 	}
-	if Random.step(r_p, Random.u64).value != Advanced.Pcg.step(a_p, Advanced.Pcg.u64).value {
-		crash "Random Pcg u64 disagreed with Advanced.Pcg"
+	if Random.step(r_p, Random.u64).value != Random.Advanced.Pcg.step(a_p, Random.Advanced.Pcg.u64).value {
+		crash "Random Pcg u64 disagreed with Random.Advanced.Pcg"
 	}
-	if Random.step(r_p, Random.bool).value != Advanced.Pcg.step(a_p, Advanced.Pcg.bool).value {
-		crash "Random Pcg bool disagreed with Advanced.Pcg"
+	if Random.step(r_p, Random.bool).value != Random.Advanced.Pcg.step(a_p, Random.Advanced.Pcg.bool).value {
+		crash "Random Pcg bool disagreed with Random.Advanced.Pcg"
 	}
-	if F64.to_bits(Random.step(r_p, Random.f64(0.0, 1.0)).value) != F64.to_bits(Advanced.Pcg.step(a_p, Advanced.Pcg.f64(0.0, 1.0)).value) {
-		crash "Random Pcg f64 disagreed with Advanced.Pcg"
+	if F64.to_bits(Random.step(r_p, Random.f64(0.0, 1.0)).value) != F64.to_bits(Random.Advanced.Pcg.step(a_p, Random.Advanced.Pcg.f64(0.0, 1.0)).value) {
+		crash "Random Pcg f64 disagreed with Random.Advanced.Pcg"
 	}
 
-	# Philox front door matches Advanced.Philox bit for bit when stream == 0
+	# Philox front door matches Random.Advanced.Philox bit for bit when stream == 0
 	r_ph = Random.init({ seed: input.seed, algorithm: Philox })
-	a_ph = Advanced.Philox.seed(input.seed)
+	a_ph = Random.Advanced.Philox.seed(input.seed)
 
-	if Random.step(r_ph, Random.u64).value != Advanced.Philox.step(a_ph, Advanced.Philox.u64).value {
-		crash "Random Philox u64 disagreed with Advanced.Philox"
+	if Random.step(r_ph, Random.u64).value != Random.Advanced.Philox.step(a_ph, Random.Advanced.Philox.u64).value {
+		crash "Random Philox u64 disagreed with Random.Advanced.Philox"
 	}
-	if Random.step(r_ph, Random.u32).value != Advanced.Philox.step(a_ph, Advanced.Philox.u32).value {
-		crash "Random Philox u32 disagreed with Advanced.Philox"
+	if Random.step(r_ph, Random.u32).value != Random.Advanced.Philox.step(a_ph, Random.Advanced.Philox.u32).value {
+		crash "Random Philox u32 disagreed with Random.Advanced.Philox"
 	}
-	if Random.step(r_ph, Random.bool).value != Advanced.Philox.step(a_ph, Advanced.Philox.bool).value {
-		crash "Random Philox bool disagreed with Advanced.Philox"
+	if Random.step(r_ph, Random.bool).value != Random.Advanced.Philox.step(a_ph, Random.Advanced.Philox.bool).value {
+		crash "Random Philox bool disagreed with Random.Advanced.Philox"
 	}
-	if Random.step(r_ph, Random.bounded_u64(1, 1000)).value != Advanced.Philox.step(a_ph, Advanced.Philox.bounded_u64(1, 1000)).value {
-		crash "Random Philox bounded_u64 disagreed with Advanced.Philox"
+	if Random.step(r_ph, Random.bounded_u64(1, 1000)).value != Random.Advanced.Philox.step(a_ph, Random.Advanced.Philox.bounded_u64(1, 1000)).value {
+		crash "Random Philox bounded_u64 disagreed with Random.Advanced.Philox"
 	}
-	if F64.to_bits(Random.step(r_ph, Random.f64(0.0, 1.0)).value) != F64.to_bits(Advanced.Philox.step(a_ph, Advanced.Philox.f64(0.0, 1.0)).value) {
-		crash "Random Philox f64 disagreed with Advanced.Philox"
+	if F64.to_bits(Random.step(r_ph, Random.f64(0.0, 1.0)).value) != F64.to_bits(Random.Advanced.Philox.step(a_ph, Random.Advanced.Philox.f64(0.0, 1.0)).value) {
+		crash "Random Philox f64 disagreed with Random.Advanced.Philox"
 	}
 
 	# next_stream always advances to a distinct state for all three algorithms
@@ -557,8 +556,8 @@ check_parity_and_allocs! = |input| {
 
 	# Non-zero stream initializes cleanly in O(1) without heap allocation across all algorithms
 	nonzero_stream = if (input.stream == 0) 1 else input.stream
-	if Random.init({ seed: input.seed, algorithm: Philox, stream: nonzero_stream }) != Random.from_philox(Advanced.Philox.seed_stream(input.seed, nonzero_stream)) {
-		crash "Random Philox stream init disagreed with Advanced.Philox.seed_stream"
+	if Random.init({ seed: input.seed, algorithm: Philox, stream: nonzero_stream }) != Random.from_philox(Random.Advanced.Philox.seed_stream(input.seed, nonzero_stream)) {
+		crash "Random Philox stream init disagreed with Random.Advanced.Philox.seed_stream"
 	}
 
 	_ = Star.expect_allocs_at_most!(

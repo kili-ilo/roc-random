@@ -1,4 +1,4 @@
-## Compares the speed of `Advanced.Xoshiro` and `Advanced.Pcg` generators.
+## Compares the speed of `Random.Advanced.Xoshiro` and `Random.Advanced.Pcg` generators.
 ##
 ## ```
 ## roc build verification/xoshiro/bench.roc --output=bench && ./bench
@@ -15,8 +15,8 @@ app [main!] {
 import pf.Monotonic
 import pf.OsStr
 import pf.Stdout
-import rand.Advanced.Pcg
-import rand.Advanced.Xoshiro
+import rand.Random.Advanced.Pcg
+import rand.Random.Advanced.Xoshiro
 
 draws : U64
 draws = 10_000_000

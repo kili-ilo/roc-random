@@ -2,13 +2,13 @@ import Core
 
 ## xoshiro256++ algorithms, seeding, and generators.
 ##
-## Exposed as `Advanced.Xoshiro`. Most code should start with `Random` (which
-## defaults to xoshiro256++). Use `Advanced.Xoshiro` directly for zero-dispatch
+## Exposed as `Random.Advanced.Xoshiro`. Most code should start with `Random` (which
+## defaults to xoshiro256++). Use `Random.Advanced.Xoshiro` directly for zero-dispatch
 ## access to the 256-bit state, explicit `jump` / `long_jump`, or bit-exact
 ## parity with Rust's `rand_xoshiro::Xoshiro256PlusPlus`.
 ##
 ## ```roc
-## import rand.Advanced.Xoshiro
+## import rand.Random.Advanced.Xoshiro
 ##
 ## worker_a = Xoshiro.seed(42)
 ## worker_b = worker_a.jump()
@@ -266,7 +266,7 @@ Xoshiro :: [].{
 	## `Generator` for an `F64` strictly inside `(0.0, 1.0)` on the exact
 	## midpoints `[2^-53, 1 - 2^-53]`.
 	##
-	## Pass this to `Advanced.Distributions.*` to sample non-uniform
+	## Pass this to `Random.Advanced.Distributions.*` to sample non-uniform
 	## distributions directly on `Xoshiro.State`.
 	unit_open_f64 : Generator(F64)
 	unit_open_f64 = |state| {

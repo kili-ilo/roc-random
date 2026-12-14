@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks `Advanced.Xoshiro` (package/Xoshiro.roc) against two independent implementations:
+# Checks `Random.Advanced.Xoshiro` (package/Xoshiro.roc) against two independent implementations:
 #   1. reference.c: Vigna's reference xoshiro256++ and SplitMix64 C code, plus
 #      the derived generators (bounded ints, floats, bool).
 #   2. rust-reference/: Rust's `rand_xoshiro` crate (seeding, raw output,

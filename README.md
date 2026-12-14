@@ -60,11 +60,11 @@ Baseline distributions on `Random`:
 - **Discrete**: `bernoulli`, `geometric`, `poisson`, `binomial`.
 - **Weighted selection**: `choice_weighted` / `choice_weighted_try` and the `weighted` / `weighted_try` generator mixture combinator (`O(log K)` per draw).
 
-Specialized distributions (`pert`, `neg_bin`, `quantiles`), generic constructors parameterized over any open-interval uniform generator, compiled `CountTable`s, and direct `*_quantile` / `*_cdf` evaluators live on `Advanced.Distributions`:
+Specialized distributions (`pert`, `neg_bin`, `quantiles`), generic constructors parameterized over any open-interval uniform generator, compiled `CountTable`s, and direct `*_quantile` / `*_cdf` evaluators live on `Random.Advanced.Distributions`:
 
 ```roc
-import rand.Advanced.Distributions
-import rand.Advanced.Xoshiro
+import rand.Random.Advanced.Distributions
+import rand.Random.Advanced.Xoshiro
 
 estimate = Distributions.pert(Xoshiro.unit_open_f64, { lo: 2.0, mode: 4.0, hi: 12.0 })?
 { value, .. } = Xoshiro.step(Xoshiro.seed(42), estimate)
@@ -83,13 +83,13 @@ Runnable examples live in `examples/`:
 - `variants.roc`: create independent streams with `stream` and `next_stream`.
 - `color.roc`: build an RGBA record from byte generators.
 - `distributions.roc`: sample from normal, Poisson, binomial, and PERT distributions.
-- `advanced.roc`: use `Advanced.Xoshiro` (`jump`, `long_jump`), `Advanced.Pcg` (`fast_forward`, `rewind`), and `Advanced.Philox` (`seek`).
+- `advanced.roc`: use `Random.Advanced.Xoshiro` (`jump`, `long_jump`), `Random.Advanced.Pcg` (`fast_forward`, `rewind`), and `Random.Advanced.Philox` (`seek`).
 
-## Algorithms and `Advanced`
+## Algorithms and `Random.Advanced`
 
-Most code only needs `Random`. Import `rand.Advanced` (or `rand.Advanced.Xoshiro`, `rand.Advanced.Pcg`, `rand.Advanced.Philox`, `rand.Advanced.Distributions`, `rand.Advanced.Math`) when you need algorithm-specific PRNG operations, zero dispatch overhead on `State`, generic or specialized distributions (`pert`, `neg_bin`, `quantiles`, compiled `CountTable`s, direct `*_quantile`/`*_cdf`), or the deterministic binary64 math helpers.
+Most code only needs `import rand.Random`. Access `Random.Advanced` (or import `rand.Random.Advanced.Xoshiro`, `rand.Random.Advanced.Pcg`, `rand.Random.Advanced.Philox`, `rand.Random.Advanced.Distributions`, `rand.Random.Advanced.Math`) when you need algorithm-specific PRNG operations, zero dispatch overhead on `State`, generic or specialized distributions (`pert`, `neg_bin`, `quantiles`, compiled `CountTable`s, direct `*_quantile`/`*_cdf`), or the deterministic binary64 math helpers.
 
-| | `Random` (default) | `Advanced.Xoshiro` | `Advanced.Pcg` | `Advanced.Philox` |
+| | `Random` (default) | `Random.Advanced.Xoshiro` | `Random.Advanced.Pcg` | `Random.Advanced.Philox` |
 | --- | --- | --- | --- | --- |
 | Algorithm | xoshiro256++ (configurable) | xoshiro256++ | PCG RXS-M-XS 32/32 | Philox-4x64-10 |
 | State size | 256 bits (default) | 256 bits | 32 bits | 128-bit key + 256-bit counter |
@@ -98,7 +98,7 @@ Most code only needs `Random`. Import `rand.Advanced` (or `rand.Advanced.Xoshiro
 | Seeding | `Random.init({ seed, algorithm?, stream? })` | `seed : U64 -> State` | `seed`, `seed_variant` | `seed`, `seed_stream`, `from_key_counter` |
 | Independent streams | `stream` field / `next_stream` | `jump` (2^128), `long_jump` (2^192) | `seed_variant` (2^31) | `stream` counter lane (2^64) |
 | Random-access seek | — | — | `fast_forward`, `rewind` | `seek` (O(1)) |
-| Reference parity | matches `Advanced` when `stream: 0` | Rust [`rand_xoshiro`](https://docs.rs/rand_xoshiro) | [pcg-c](https://github.com/imneme/pcg-c) | Random123 / NumPy `Philox` |
+| Reference parity | matches `Random.Advanced` when `stream: 0` | Rust [`rand_xoshiro`](https://docs.rs/rand_xoshiro) | [pcg-c](https://github.com/imneme/pcg-c) | Random123 / NumPy `Philox` |
 
 None of these generators are cryptographically secure. Do not use them for keys, tokens, or secrets.
 
@@ -106,7 +106,7 @@ None of these generators are cryptographically secure. Do not use them for keys,
 
 External verification tooling lives under [`verification/`](verification/README.md):
 
-- **Package tests**: `roc test package/main.roc` runs unit tests and embedded known-answer vectors for `Advanced.Xoshiro`, `Advanced.Pcg`, `Advanced.Philox`, `Math`, `Distributions`, and `Random`.
+- **Package tests**: `roc test package/main.roc` runs unit tests and embedded known-answer vectors for `Random.Advanced.Xoshiro`, `Random.Advanced.Pcg`, `Random.Advanced.Philox`, `Random.Advanced.Math`, `Random.Advanced.Distributions`, and `Random`.
 - **Oracles (`verification/oracles/`)**: A [`roc-star`](https://github.com/lukewilliamboswell/roc-star) suite with fuzz properties, allocation checks, per-algorithm state-machine models, bitvector proofs (`Solve`), and `Bench` scaling checks. See [`verification/oracles/README.md`](verification/oracles/README.md).
 - **External reference checks (`verification/xoshiro/`)**: Local scripts that diff against Vigna's C reference and Rust's `rand_xoshiro`, plus the PractRand 0.95 harness and logs. See [`verification/xoshiro/README.md`](verification/xoshiro/README.md).
 

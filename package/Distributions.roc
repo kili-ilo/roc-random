@@ -4,21 +4,21 @@ import Math
 ## Generic probability distributions, compiled count tables, and direct CDF /
 ## quantile evaluators.
 ##
-## Exposed as `Advanced.Distributions`. Everyday distributions are available
-## directly on `Random` with no extra wiring. Use `Advanced.Distributions` when
+## Exposed as `Random.Advanced.Distributions`. Everyday distributions are available
+## directly on `Random` with no extra wiring. Use `Random.Advanced.Distributions` when
 ## you want:
 ##
 ## - Any distribution parameterized over your own open-interval uniform source
-##   in `[2^-53, 1 - 2^-53]` (such as `Advanced.Xoshiro.unit_open_f64`,
-##   `Advanced.Philox.unit_open_f64`, `Random.unit_open_f64`, or a custom
+##   in `[2^-53, 1 - 2^-53]` (such as `Random.Advanced.Xoshiro.unit_open_f64`,
+##   `Random.Advanced.Philox.unit_open_f64`, `Random.unit_open_f64`, or a custom
 ##   quasi-random sequence).
 ## - Specialized statistical distributions (`pert`, `neg_bin`, `quantiles`).
 ## - Compiled `CountTable`s and direct `*_quantile` / `*_cdf` evaluators for
 ##   deterministic quantile evaluation, antithetic variates, or CDF inspection.
 ##
 ## ```roc
-## import rand.Advanced.Distributions
-## import rand.Advanced.Xoshiro
+## import rand.Random.Advanced.Distributions
+## import rand.Random.Advanced.Xoshiro
 ##
 ## est = Distributions.pert(Xoshiro.unit_open_f64, { lo: 2.0, mode: 4.0, hi: 12.0 })?
 ## { value, .. } = Xoshiro.step(Xoshiro.seed(42), est)
@@ -30,7 +30,7 @@ Distributions :: [].{
 
 	## State-threading generator shape accepted and returned by distribution
 	## constructors. Structurally matches `Random.Generator` and
-	## `Advanced.{Xoshiro, Pcg, Philox}.Generator`.
+	## `Random.Advanced.{Xoshiro, Pcg, Philox}.Generator`.
 	Generator(state, value) : state -> { value : value, state : state }
 
 	## Compiled mode-centred CDF table for discrete count distributions

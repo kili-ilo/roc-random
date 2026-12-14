@@ -3,32 +3,32 @@ app [main!] {
 	roc: "0.1.0",
 }
 
-import rand.Advanced
 import rand.Random
 
-# Most code uses `Random.init({ seed: ... })`. Reach for `Advanced.Xoshiro`,
-# `Advanced.Pcg`, or `Advanced.Philox` when you need direct algorithm-specific
-# operations such as `jump`/`long_jump`, `fast_forward`/`rewind`, or O(1) `seek`.
+# Most code uses `Random.init({ seed: ... })`. Reach for `Random.Advanced.Xoshiro`,
+# `Random.Advanced.Pcg`, or `Random.Advanced.Philox` when you need direct
+# algorithm-specific operations such as `jump`/`long_jump`, `fast_forward`/`rewind`,
+# or O(1) `seek`.
 
-roll_dice : Advanced.Xoshiro.Generator(List(U8))
-roll_dice = Advanced.Xoshiro.list(Advanced.Xoshiro.bounded_u8(1, 6), 5)
+roll_dice : Random.Advanced.Xoshiro.Generator(List(U8))
+roll_dice = Random.Advanced.Xoshiro.list(Random.Advanced.Xoshiro.bounded_u8(1, 6), 5)
 
 # Split one xoshiro256++ seed into non-overlapping 2^128-step worker streams.
 worker_streams : U64 -> List(List(U8))
 worker_streams = |seed_num| {
-	first = Advanced.Xoshiro.seed(seed_num)
+	first = Random.Advanced.Xoshiro.seed(seed_num)
 	second = first.jump()
 	third = second.jump()
 
-	[first, second, third].map(|state| Advanced.Xoshiro.step(state, roll_dice).value)
+	[first, second, third].map(|state| Random.Advanced.Xoshiro.step(state, roll_dice).value)
 }
 
 # PCG supports O(log n) `fast_forward` and `rewind` over its 2^32 cycle.
 pcg_rewind_demo : U32 -> Bool
 pcg_rewind_demo = |seed_num| {
-	initial = Advanced.Pcg.seed(seed_num)
-	first_three = Advanced.Pcg.list(Advanced.Pcg.u32, 3)(initial)
-	replayed = Advanced.Pcg.list(Advanced.Pcg.u32, 3)(first_three.state.rewind(3))
+	initial = Random.Advanced.Pcg.seed(seed_num)
+	first_three = Random.Advanced.Pcg.list(Random.Advanced.Pcg.u32, 3)(initial)
+	replayed = Random.Advanced.Pcg.list(Random.Advanced.Pcg.u32, 3)(first_three.state.rewind(3))
 
 	first_three.value == replayed.value
 }
@@ -36,9 +36,9 @@ pcg_rewind_demo = |seed_num| {
 # Philox supports O(1) random-access `seek` to any 64-bit output offset.
 philox_seek_demo : U64 -> Bool
 philox_seek_demo = |seed_num| {
-	initial = Advanced.Philox.seed(seed_num)
-	stepped = Advanced.Philox.list(Advanced.Philox.u64, 6)(initial).value
-	jumped = Advanced.Philox.step(initial.seek(5), Advanced.Philox.u64).value
+	initial = Random.Advanced.Philox.seed(seed_num)
+	stepped = Random.Advanced.Philox.list(Random.Advanced.Philox.u64, 6)(initial).value
+	jumped = Random.Advanced.Philox.step(initial.seek(5), Random.Advanced.Philox.u64).value
 
 	match stepped.get(5) {
 		Ok(sixth) => sixth == jumped
@@ -69,7 +69,7 @@ expect {
 		and pcg_rewind_demo(42)
 		and philox_seek_demo(42)
 		and Random.step(Random.init({ seed: 42, algorithm: Pcg }), Random.u32).value
-			== Advanced.Pcg.step(Advanced.Pcg.seed(42), Advanced.Pcg.u32).value
+			== Random.Advanced.Pcg.step(Random.Advanced.Pcg.seed(42), Random.Advanced.Pcg.u32).value
 		and Random.step(Random.init({ seed: 42, algorithm: Philox }), Random.u64).value
-			== Advanced.Philox.step(Advanced.Philox.seed(42), Advanced.Philox.u64).value
+			== Random.Advanced.Philox.step(Random.Advanced.Philox.seed(42), Random.Advanced.Philox.u64).value
 }

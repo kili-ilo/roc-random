@@ -1,4 +1,4 @@
-import rand.Advanced
+import rand.Random
 import star.Model
 import star.Solve
 import star.Target
@@ -21,17 +21,17 @@ Event := [StepU32, FastForward1, FastForward2, Rewind1, Rewind2].{
 }
 
 ModelState := {
-	state : Advanced.Pcg.State,
+	state : Random.Advanced.Pcg.State,
 	offset : I64,
 }.{
 	is_eq : _
 	to_hash : _
 }
 
-origin : Advanced.Pcg.State
-origin = Advanced.Pcg.seed(42)
+origin : Random.Advanced.Pcg.State
+origin = Random.Advanced.Pcg.seed(42)
 
-at_offset : I64 -> Advanced.Pcg.State
+at_offset : I64 -> Random.Advanced.Pcg.State
 at_offset = |offset|
 	if offset >= 0 {
 		origin.fast_forward(offset.to_u32_wrap())
@@ -60,7 +60,7 @@ machine = {
 	},
 	step: |ModelState.({ state, offset }), event|
 		match event {
-			StepU32 => ModelState.{ state: Advanced.Pcg.u32(state).state, offset: offset + 1 }
+			StepU32 => ModelState.{ state: Random.Advanced.Pcg.u32(state).state, offset: offset + 1 }
 			FastForward1 => ModelState.{ state: state.fast_forward(1), offset: offset + 1 }
 			FastForward2 => ModelState.{ state: state.fast_forward(2), offset: offset + 2 }
 			Rewind1 => ModelState.{ state: state.rewind(1), offset: offset - 1 }
