@@ -1103,6 +1103,62 @@ expect {
 	cut <= low and low <= high and high - cut < 1e-12
 }
 
+## Adjacent binary64 inputs from the upper-tail PERT fuzz case. The reference
+## probabilities use 80-digit regularized beta integrals over the retained tail.
+expect {
+	f = Random.Advanced.Distributions.pert_cdf({
+		lo: -30.576383817449646,
+		mode: -25.692467589479858,
+		hi: -6.156802677600709,
+		lambda: 1.0,
+		bounds: Above(-14.703656076547835),
+	})?
+	left = f(-12.610534876685554)
+	right = f(-12.610534876685552)
+	left < right and abs_f64(left - 0.3882352941176474) <= two_pow_neg_52
+		and abs_f64(right - 0.3882352941176477) <= two_pow_neg_52
+}
+
+## Nearby interior targets remain ordered when the reflected beta exponent
+## is below one and the other exponent is above one.
+expect {
+	q = Random.Advanced.Distributions.pert_quantile({
+		lo: 16.136814662787536,
+		mode: 19.865370396365016,
+		hi: 34.77959333067493,
+		lambda: 1.0 + (99.0 / 255.0) * 5.0,
+		bounds: Above(28.25462079691434),
+	})?
+	q(0.3882352941176471) <= q(0.3882352941176478)
+}
+
+## The same ordering must hold after an affine change of support. These
+## adjacent x values have distinct 80-digit conditional beta probabilities.
+expect {
+	f = Random.Advanced.Distributions.pert_cdf({
+		lo: -28.56883185891544,
+		mode: -24.840008329503675,
+		hi: -9.924714211856617,
+		lambda: 1.0 + (156.0 / 255.0) * 5.0,
+		bounds: Above(-16.450155388327204),
+	})?
+	left = f(-15.687012300473677)
+	right = f(-15.687012300473675)
+	left < right and abs_f64(left - 0.38823529411764685) <= 4.0 * two_pow_neg_52
+		and abs_f64(right - 0.3882352941176476) <= 4.0 * two_pow_neg_52
+}
+
+## A truncated normal must also preserve order when the two targets
+## differ by just four binary64 steps.
+expect {
+	q = Random.Advanced.Distributions.normal_quantile({
+		mean: -22.18017578125,
+		std_dev: 6.091966124971389,
+		bounds: Above(-19.134192718764304),
+	})?
+	q(0.38823529411764757) <= q(0.3882352941176478)
+}
+
 check_cdf_quantile_inversion! : InversionInput => Fuzz.Outcome
 check_cdf_quantile_inversion! = |input| {
 	cut = 0.5 + 6.5 * (input.mode_frac_raw.to_f64() / 255.0)

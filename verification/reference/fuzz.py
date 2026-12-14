@@ -20,7 +20,7 @@ WORK = ROOT / ".roc-random-tmp" / "reference"
 CACHE = WORK / "v1"
 SHARD = 16384
 FAMILIES = ("normal", "truncated", "pert", "endpoint", "beta", "skew", "poisson", "binomial", "nb2",
-            "contracts", "pcg")
+            "contracts", "pcg", "validation", "pert_tail")
 
 
 def beta_cdf(a, b, x):
@@ -93,7 +93,7 @@ def count_quantiles(family, rng, u):
 
 
 def generate_shard(family, seed, index, size):
-    if family in ("contracts", "pcg"):
+    if family in ("contracts", "pcg", "validation"):
         return controls.encode(controls.generated(family, seed, index, size))
 
     import numpy as np
@@ -114,6 +114,21 @@ def generate_shard(family, seed, index, size):
     elif family == "truncated":
         tag, fields = "Truncated", ("u", "triangle", "exponential")
         columns = (u, 1 - (1 - .999998) * np.sqrt(1 - u), 27 - np.log1p(-u))
+    elif family == "pert_tail":
+        # Evaluate the reflected beta tail directly. Evaluate the CDF at
+        # the rounded x sent to Roc, which can differ from the input u.
+        lo = rng.uniform(-50, 25, size)
+        hi = lo + rng.uniform(1, 30, size)
+        mode = lo + rng.uniform(.05, .95, size) * (hi - lo)
+        cut = lo + rng.uniform(.5, .85, size) * (hi - lo)
+        lam = rng.uniform(1, 7, size)
+        a = 1 + lam * ((mode - lo) / (hi - lo))
+        b = 1 + lam * ((hi - mode) / (hi - lo))
+        retained = sp.betainc(b, a, (hi - cut) / (hi - lo))
+        x = np.clip(hi - (hi - lo) * sp.betaincinv(b, a, (1 - u) * retained), cut, hi)
+        p = 1 - sp.betainc(b, a, (hi - x) / (hi - lo)) / retained
+        tag, fields = "PertTail", ("lo", "mode", "hi", "lambda", "cut", "u", "x", "p")
+        columns = (lo, mode, hi, lam, cut, u, x, p)
     elif family in ("pert", "endpoint"):
         tag, fields = "Pert", ("mode", "lambda", "u", "x")
         if family == "endpoint":

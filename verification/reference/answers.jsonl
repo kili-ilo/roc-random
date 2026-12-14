@@ -110,3 +110,32 @@
 {"PoissonQ": {"lambda": 1000.0, "u": 0.9999999999999999, "n": 1270}}
 {"NegBinQ": {"mean": 1000.0, "dispersion": 1.0, "u": 0.9999999999999999, "n": 36755}}
 {"BinomialQ": {"trials": 2150, "probability": 0.7728818515119767, "u": 7.503606394381629e-16, "n": 1501}}
+{"PertTail": {"lo": -30.576383817449646, "mode": -25.692467589479858, "hi": -6.156802677600709, "lambda": 1.0, "cut": -14.703656076547835, "u": 0.3882352941176474, "x": -12.610534876685554, "p": 0.3882352941176474}}
+{"PertTail": {"lo": -30.576383817449646, "mode": -25.692467589479858, "hi": -6.156802677600709, "lambda": 1.0, "cut": -14.703656076547835, "u": 0.3882352941176477, "x": -12.610534876685552, "p": 0.3882352941176477}}
+{"PertTail": {"lo": -28.56883185891544, "mode": -24.840008329503675, "hi": -9.924714211856617, "lambda": 4.0588235294117645, "cut": -16.450155388327204, "u": 0.38823529411764685, "x": -15.687012300473677, "p": 0.38823529411764685}}
+{"PertTail": {"lo": -28.56883185891544, "mode": -24.840008329503675, "hi": -9.924714211856617, "lambda": 4.0588235294117645, "cut": -16.450155388327204, "u": 0.38823529411764757, "x": -15.687012300473675, "p": 0.38823529411764757}}
+{"Contract": {"api": "f32", "input": "nan", "expected": "NonFiniteBounds"}}
+{"Contract": {"api": "f32", "input": "inf", "expected": "NonFiniteBounds"}}
+{"Contract": {"api": "f32", "input": "-1.0", "expected": "EmptyRange"}}
+{"Contract": {"api": "f32", "input": "-0.0", "expected": "EmptyRange"}}
+{"Contract": {"api": "f32", "input": "1.0", "expected": "Ok"}}
+{"Contract": {"api": "f64", "input": "nan", "expected": "NonFiniteBounds"}}
+{"Contract": {"api": "f64", "input": "inf", "expected": "NonFiniteBounds"}}
+{"Contract": {"api": "f64", "input": "-1.0", "expected": "EmptyRange"}}
+{"Contract": {"api": "f64", "input": "-0.0", "expected": "EmptyRange"}}
+{"Contract": {"api": "f64", "input": "1.0", "expected": "Ok"}}
+{"Contract": {"api": "choice_weighted", "input": "nan", "expected": "NaNWeight(0)"}}
+{"Contract": {"api": "choice_weighted", "input": "inf", "expected": "Ok"}}
+{"Contract": {"api": "choice_weighted", "input": "-1.0", "expected": "NegativeWeight(0)"}}
+{"Contract": {"api": "choice_weighted", "input": "-0.0", "expected": "Ok"}}
+{"Contract": {"api": "choice_weighted", "input": "1.0", "expected": "Ok"}}
+{"Contract": {"api": "choice_weighted_try", "input": "nan", "expected": "NaNWeight(1)"}}
+{"Contract": {"api": "choice_weighted_try", "input": "inf", "expected": "Ok"}}
+{"Contract": {"api": "choice_weighted_try", "input": "-1.0", "expected": "NegativeWeight(1)"}}
+{"Contract": {"api": "choice_weighted_try", "input": "-0.0", "expected": "Ok"}}
+{"Contract": {"api": "choice_weighted_try", "input": "1.0", "expected": "Ok"}}
+{"Contract": {"api": "weighted", "input": "nan", "expected": "InvalidWeights"}}
+{"Contract": {"api": "weighted", "input": "inf", "expected": "InvalidWeights"}}
+{"Contract": {"api": "weighted", "input": "-1.0", "expected": "InvalidWeights"}}
+{"Contract": {"api": "weighted", "input": "-0.0", "expected": "InvalidWeights"}}
+{"Contract": {"api": "weighted", "input": "1.0", "expected": "Ok"}}

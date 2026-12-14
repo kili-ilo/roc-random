@@ -712,7 +712,7 @@ Distributions :: [].{
 	## ```
 	pert_cdf : PertConfig -> Try((F64 -> F64), [InvalidParams, TruncationMassTooSmall])
 	pert_cdf = |config| {
-		{ lo, hi, span, t_lo, t_hi, alpha, beta_param, f_lo, s_lo, mass, interpolation, .. } = compile_pert_quantile(config)?
+		{ lo, hi, span, t_lo, t_hi, alpha, beta_param, log_beta, f_lo, s_lo, mass, interpolation, .. } = compile_pert_quantile(config)?
 		match interpolation {
 			NearUniform(slope) => return Ok(
 				|x| {
@@ -731,10 +731,10 @@ Distributions :: [].{
 				} else if x >= t_hi {
 					1.0
 				} else if f_lo > 0.5 {
-					s = Math.inc_beta((hi - x) / span, beta_param, alpha)
+					s = pert_beta_cdf((hi - x) / span, beta_param, alpha, log_beta)
 					clamp_f64((s_lo - s) / mass, 0.0, 1.0)
 				} else {
-					f = Math.inc_beta((x - lo) / span, alpha, beta_param)
+					f = pert_beta_cdf((x - lo) / span, alpha, beta_param, log_beta)
 					clamp_f64((f - f_lo) / mass, 0.0, 1.0)
 				},
 		)
@@ -1446,11 +1446,18 @@ truncated_normal_z = |raw_u, a, b, f_lo, s_hi, mass| {
 	}
 	p = f_lo + u * mass
 	if p <= 0.5 {
-		Math.norm_inv_cdf(p) ?? 0.0
+		normal_tail_quantile(p)
 	} else {
-		q = s_hi + (1.0 - u) * mass
-		0.0 - (Math.norm_inv_cdf(q) ?? 0.0)
+		0.0 - normal_tail_quantile(s_hi + (1.0 - u) * mass)
 	}
+}
+
+# The derivative of the inverse normal CDF is 1 / phi(z).
+normal_tail_quantile : F64 -> F64
+normal_tail_quantile = |p| {
+	q = probability_anchor(p)
+	z = Math.norm_inv_cdf(q) ?? 0.0
+	if (p == q) z else z + (p - q) * 2.5066282746310005 * Math.exp(0.5 * z * z)
 }
 
 normal_value : F64, F64, F64 -> F64
@@ -1597,13 +1604,13 @@ compile_pert_quantile = |{ lo, mode, hi, lambda, bounds }| {
 		return Err(InvalidParams)
 	}
 	log_beta = Math.lgamma(alpha) + Math.lgamma(beta_param) - Math.lgamma(alpha + beta_param)
-	f_lo = Math.inc_beta((t_lo - lo) / span, alpha, beta_param)
-	s_lo = Math.inc_beta((hi - t_lo) / span, beta_param, alpha)
-	s_hi = Math.inc_beta((hi - t_hi) / span, beta_param, alpha)
+	f_lo = pert_beta_cdf((t_lo - lo) / span, alpha, beta_param, log_beta)
+	s_lo = pert_beta_cdf((hi - t_lo) / span, beta_param, alpha, log_beta)
+	s_hi = pert_beta_cdf((hi - t_hi) / span, beta_param, alpha, log_beta)
 	mass = if f_lo > 0.5 {
 		s_lo - s_hi
 	} else {
-		Math.inc_beta((t_hi - lo) / span, alpha, beta_param) - f_lo
+		pert_beta_cdf((t_hi - lo) / span, alpha, beta_param, log_beta) - f_lo
 	}
 	if !(mass >= min_truncation_mass) {
 		return Err(TruncationMassTooSmall)
@@ -1623,6 +1630,33 @@ compile_pert_quantile = |{ lo, mode, hi, lambda, bounds }| {
 	Ok({ lo, hi, span, alpha, beta_param, log_beta, t_lo, t_hi, f_lo, s_lo, s_hi, mass, interpolation })
 }
 
+# Compute nearby arguments from a shared value and a local derivative.
+# Retaining 32 fraction bits keeps the step below 2^-32 of the distance
+# to either endpoint. For moderate shapes the quadratic term is smaller
+# than binary64 roundoff. This avoids subtracting independently rounded
+# continued fractions for inputs only a few representable steps apart.
+probability_anchor : F64 -> F64
+probability_anchor = |x| {
+	d = if (x <= 0.5) x else 1.0 - x
+	if (d <= 1e-12) return x
+	base = F64.from_bits(d.to_bits().bitwise_and(0xffff_ffff_fff0_0000))
+	if (x <= 0.5) base else 1.0 - base
+}
+
+pert_anchor : F64, F64, F64 -> F64
+pert_anchor = |x, a, b| if (a == 1.0 or b == 1.0 or a >= 16.0 or b >= 16.0) x else probability_anchor(x)
+
+beta_pdf : F64, F64, F64, F64 -> F64
+beta_pdf = |x, a, b, log_beta|
+	Math.exp((a - 1.0) * (Math.ln(x) ?? -(F64.infinity)) + (b - 1.0) * (Math.log1p(0.0 - x) ?? -(F64.infinity)) - log_beta)
+
+pert_beta_cdf : F64, F64, F64, F64 -> F64
+pert_beta_cdf = |x, a, b, log_beta| {
+	base = pert_anchor(x, a, b)
+	p = Math.inc_beta(base, a, b)
+	if (x == base) p else p + (x - base) * beta_pdf(base, a, b, log_beta)
+}
+
 pert_quantile_at : CompiledPertQuantile, F64 -> F64
 pert_quantile_at = |params, raw_u| {
 	{ lo, hi, span, alpha, beta_param, log_beta, t_lo, t_hi, f_lo, s_hi, mass, .. } = params
@@ -1631,15 +1665,17 @@ pert_quantile_at = |params, raw_u| {
 		NearUniform(slope) => return t_lo + (t_hi - t_lo) * (u + slope * u * (1.0 - u))
 		General => {}
 	}
-	p = f_lo + u * mass
+	base = pert_anchor(u, alpha, beta_param)
+	p = f_lo + base * mass
 	# Very close to a truncation cut, the change in the target can be
 	# smaller than Newton's relative stopping tolerance.
 	near_cut = (t_lo > lo and u < 1e-12) or (t_hi < hi and 1.0 - u < 1e-12)
 	x = if p <= 0.5 {
 		t = beta_inv_cdf(p, alpha, beta_param, log_beta, (t_lo - lo) / span, (t_hi - lo) / span, near_cut)
-		lo + span * t
+		dt = if (base == u) 0.0 else (u - base) * mass / beta_pdf(t, alpha, beta_param, log_beta)
+		lo + span * (t + dt)
 	} else {
-		q = s_hi + (1.0 - u) * mass
+		q = s_hi + (1.0 - base) * mass
 		if alpha == 1.0 {
 			# Even above the median a left mode can put x within an ulp
 			# of lo. Avoid subtracting a reflected value rounded to 1.
@@ -1647,7 +1683,8 @@ pert_quantile_at = |params, raw_u| {
 			lo + span * t
 		} else {
 			s = beta_inv_cdf(q, beta_param, alpha, log_beta, (hi - t_hi) / span, (hi - t_lo) / span, near_cut)
-			hi - span * s
+			ds = if (base == u) 0.0 else (base - u) * mass / beta_pdf(s, beta_param, alpha, log_beta)
+			hi - span * (s + ds)
 		}
 	}
 	clamp_f64(x, t_lo, t_hi)
@@ -1826,11 +1863,7 @@ beta_inv_cdf = |target, a, b, log_beta, x_lo, x_hi, near_cut| {
 		if mid == $lo or mid == $hi or abs_f64(fx) <= 1e-14 * target {
 			$done = True
 		} else {
-			log_pdf =
-				(a - 1.0) * (Math.ln($x) ?? -(F64.infinity))
-					+ (b - 1.0) * (Math.log1p(0.0 - $x) ?? -(F64.infinity))
-					- log_beta
-			pdf = Math.exp(log_pdf)
+			pdf = beta_pdf($x, a, b, log_beta)
 			$x =
 				if pdf > 0.0 and pdf.is_finite() {
 					cand = $x - fx / pdf

@@ -247,6 +247,14 @@ Math :: [].{
 			0.0 - Math.expm1(beta_small_log(1.0 - x, b, a))
 		} else if a < 0.01 and x < (a + 1.0) / (a + b + 2.0) {
 			Math.exp(beta_small_log(x, a, b))
+		} else if a > 1.0 and b > 1.0 and a < 16.0 and b < 16.0 and (if (x <= 0.5) b else a) <= 2.0 {
+			# The integrated binomial series has only negative corrections
+			# here. Each is at most half its predecessor on the nearer side.
+			# This avoids accumulated rounding in the continued fraction.
+			(c, d, t) = if (x <= 0.5) (a, b, x) else (b, a, 1.0 - x)
+			base = Math.lgamma(c + d) - Math.lgamma(d) - Math.lgamma(c + 1.0)
+			log_tail = beta_series_log(t, c, d, base)
+			if (x <= 0.5) Math.exp(log_tail) else 0.0 - Math.expm1(log_tail)
 		} else if a >= 1e5 and b >= 1e5 {
 			beta_large(x, a, b)
 		} else if b >= 1e5 {
@@ -301,7 +309,10 @@ log_gamma_delta = |var $z, h| {
 # expansion of (1-t)^(b-1), keeping the leading 1 out of the sum.
 # Here x < (1+a)/(2+a+b), so b*x <= 1.01 and x < 0.51.
 beta_small_log : F64, F64, F64 -> F64
-beta_small_log = |x, a, b| {
+beta_small_log = |x, a, b| beta_series_log(x, a, b, log_gamma_delta(b, a) - log_gamma_delta(1.0, a))
+
+beta_series_log : F64, F64, F64, F64 -> F64
+beta_series_log = |x, a, b, base| {
 	var $term = a * (1.0 - b) * x / (a + 1.0)
 	var $sum = $term
 	var $i = 2.0
@@ -310,7 +321,7 @@ beta_small_log = |x, a, b| {
 		$sum = $sum + $term
 		$i = $i + 1.0
 	}
-	log_gamma_delta(b, a) - log_gamma_delta(1.0, a) + a * ln_pos(x) + log1p_valid($sum)
+	base + a * ln_pos(x) + log1p_valid($sum)
 }
 
 # log(x^a (1-x)^b / (c B(a,b))). Near the mean, cancel both linear

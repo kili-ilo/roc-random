@@ -97,6 +97,28 @@ def generate():
     assert binomial_cdf(1500) <= u < binomial_cdf(1501)
     yield from rows("BinomialQ", ("trials", "probability", "u", "n"), [(2150, p, u, 1501)])
 
+    # Invert the test direction at adjacent representable x values. Use
+    # high precision for both integrals, including the normalization.
+    for lo, mode, hi, lam, cut, xs in [
+        (-30.576383817449646, -25.692467589479858, -6.156802677600709, 1., -14.703656076547835,
+         [-12.610534876685554, -12.610534876685552]),
+        (-28.56883185891544, -24.840008329503675, -9.924714211856617, 1 + 156 / 255 * 5,
+         -16.450155388327204, [-15.687012300473677, -15.687012300473675]),
+    ]:
+        span = mp.mpf(hi) - lo
+        a = 1 + lam * (mp.mpf(mode) - lo) / span
+        b = 1 + lam * (mp.mpf(hi) - mode) / span
+        retained = mp.betainc(b, a, 0, (mp.mpf(hi) - cut) / span)
+        for x in xs:
+            p = float(1 - mp.betainc(b, a, 0, (mp.mpf(hi) - x) / span) / retained)
+            yield from rows("PertTail", ("lo", "mode", "hi", "lambda", "cut", "u", "x", "p"),
+                            [(lo, mode, hi, lam, cut, p, x, p)])
+
+    from controls import contract, VALIDATION
+    for api in VALIDATION:
+        for value in (float("nan"), float("inf"), -1., -0., 1.):
+            yield json.dumps(contract(api, value), allow_nan=False)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

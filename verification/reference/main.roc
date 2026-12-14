@@ -97,6 +97,19 @@ check_contract = |api, input, expected| {
 		_ => F64.from_str(input)?
 	}
 	actual = match api {
+		"f32" => {
+			hi = match input {
+				"nan" => F32.nan
+				"inf" => F32.infinity
+				"-inf" => -(F32.infinity)
+				_ => F32.from_str(input)?
+			}
+			outcome(Random.f32(0.0, hi))
+		}
+		"f64" => outcome(Random.f64(0.0, x))
+		"choice_weighted" => outcome(Random.choice_weighted((A, x), [(B, 0.0)]))
+		"choice_weighted_try" => outcome(Random.choice_weighted_try([(A, 1.0), (B, x)]))
+		"weighted" => outcome(Random.weighted({ weight: x, generator: Random.static(A) }, []))
 		"bernoulli" => outcome(Random.bernoulli(x))
 		"geometric" => outcome(Random.geometric(x))
 		"exponential" => outcome(Random.exponential({ rate: x }))
@@ -170,6 +183,17 @@ check = |row| match row {
 		q = Distributions.pert_quantile({ lo: 0.0, mode, hi: 1.0, lambda })?
 		close("PERT", q(u), x, 2e-12 * x)
 	}
+	PertTail({ lo, mode, hi, lambda, cut, u, x, p }) => {
+		cfg : Distributions.PertConfig
+		cfg = { lo, mode, hi, lambda, bounds: Above(cut) }
+		q = Distributions.pert_quantile(cfg)?
+		gen = Distributions.pert(fixed, cfg)?
+		f = Distributions.pert_cdf(cfg)?
+		tol = 2e-12 * (hi - cut)
+		close("conditional PERT quantile", q(u), x, tol)?
+		close("conditional PERT sampler", gen(u).value, x, tol)?
+		close("conditional PERT CDF", f(x), p, 2e-12)
+	}
 	IncBeta({ a, b, x, p }) => {
 		tolerance = if (a >= 1e4 and b >= 1e4) 1e-9 * p else 2e-11 * p
 		got = Math.inc_beta(x, a, b)
@@ -216,6 +240,18 @@ expect check_group(
 expect check_group(
 	|row| match row {
 		Pert(_) => True
+		_ => False
+	},
+)
+expect check_group(
+	|row| match row {
+		PertTail(_) => True
+		_ => False
+	},
+)
+expect check_group(
+	|row| match row {
+		Contract(_) => True
 		_ => False
 	},
 )

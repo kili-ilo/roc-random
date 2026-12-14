@@ -9,12 +9,24 @@ import tempfile
 
 APIS = ("bernoulli", "geometric", "exponential", "normal", "normal_above", "gamma", "beta",
         "poisson", "poisson_above_zero", "binomial", "neg_bin", "ln", "log1p", "norm_inv_cdf")
+VALIDATION = ("f32", "f64", "choice_weighted", "choice_weighted_try", "weighted")
 BOUNDARIES = (math.nan, math.inf, -math.inf, -1., -.0, 0., 1., math.nextafter(1., 0.),
               math.nextafter(1., 2.), -1e-30, 1e-30, 7., 8.)
 
 
 def expected(api, x):
     """Public parameter domains, including distinct error tags at valid empty supports."""
+    if api in ("f32", "f64"):
+        if not math.isfinite(x):
+            return "NonFiniteBounds"
+        return "Ok" if x > 0 else "EmptyRange"
+    if api in ("choice_weighted", "choice_weighted_try"):
+        index = 0 if api == "choice_weighted" else 1
+        if math.isnan(x):
+            return f"NaNWeight({index})"
+        return f"NegativeWeight({index})" if x < 0 else "Ok"
+    if api == "weighted":
+        return "Ok" if math.isfinite(x) and x > 0 else "InvalidWeights"
     if api == "bernoulli":
         return "Ok" if 0 <= x <= 1 else "InvalidProbability"
     if api == "geometric":
@@ -70,9 +82,10 @@ def pcg(seed, bits, hi):
 def generated(family, seed, index, size):
     rng = random.Random(f"{family}-{seed}-{index}")
     for i in range(size):
-        if family == "contracts":
-            api = APIS[i % len(APIS)]
-            j = i // len(APIS)
+        if family in ("contracts", "validation"):
+            apis = APIS if family == "contracts" else VALIDATION
+            api = apis[i % len(apis)]
+            j = i // len(apis)
             if index == 0 and j < len(BOUNDARIES):
                 x = BOUNDARIES[j]
             elif api == "normal_above":

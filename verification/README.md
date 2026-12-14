@@ -15,7 +15,7 @@ python3 verification/run_oracles.py
 
 The example checks exercise the declared dependencies before any bundle substitution. The release workflow also checks the new published URL before proposing a pin update.
 
-`mutations.py` first tests an unchanged temporary copy. Five changes target the stream collision guard, a PCG stream bit, overflowing weights, a binary search boundary and a rescaled normal tail. Four more restore numerical errors in the discrete tail sum, the omitted mass cutoff, the PERT inverse and incomplete beta. Each change must compile and fail at least one test. A stale edit, compiler error or surviving mutation fails the check.
+`mutations.py` first tests an unchanged temporary copy. Seven changes target the stream collision guard, a PCG stream bit, overflowing weights, the index and tag of a weight error, a binary search boundary and a rescaled normal tail. Four more restore numerical errors in the discrete tail sum, the omitted mass cutoff, the PERT inverse and incomplete beta. Each change must compile and fail at least one test. A stale edit, compiler error or surviving mutation fails the check.
 
 `run_oracles.py` builds the pinned roc-star suite with `--fuzz --debug`, requests certified Solve proofs and exhaustive model checks, then runs each fuzz target and model walk separately. The PR budget is 2,000 attempts or ten seconds per target with seed 161. The runner requires declared goals, reports accepted inputs and corpus size, and fails if fewer than half the attempts were accepted. Selected targets start with full-width raw records so mutations can reach trailing fields. Named examples still run first. Acceptance counts alone do not measure which branches were explored.
 
@@ -65,8 +65,8 @@ Use Python 3.11 or newer with the pinned packages above. The Python driver build
 # Run the API and PCG controls, including five isolated source mutations
 python3 verification/reference/fuzz.py --mutate --family contracts --family pcg --cases 200000
 
-# Exercise all eleven families with a fixed seed
-python3 verification/reference/fuzz.py --cases 2200000 --jobs 8 --seed 2026
+# Exercise all thirteen families with a fixed seed
+python3 verification/reference/fuzz.py --cases 2600000 --jobs 8 --seed 2026
 
 # Focus on a single distribution
 python3 verification/reference/fuzz.py --family nb2 --cases 100000 --seed 42
@@ -78,9 +78,19 @@ Each run first injects four wrong answers among valid cases and checks that the 
 | --- | --- |
 | `normal`, `truncated` | Conditional normal and log-normal quantiles and samplers, a bounded triangle and an exponential tail |
 | `pert`, `endpoint` | SciPy beta inversion and closed forms for extreme endpoint modes |
+| `pert_tail` | Conditional PERT quantile, sampler and CDF on shifted intervals truncated from below. SciPy evaluates the reflected beta tail at the rounded value sent to Roc |
 | `beta`, `skew` | Regularized incomplete beta near the mean and with tiny shapes. mpmath resolves possible SciPy underflow |
 | `poisson`, `binomial`, `nb2` | Both discrete sampling paths must return the first integer with CDF greater than the draw. The upper half uses survival probabilities |
 | `contracts`, `pcg` | Exact success and error tags across 14 APIs, plus bounded PCG outputs and state advancement against a Python integer model |
+| `validation` | Exact tags for float bounds, weighted values and generator mixtures. Includes NaN, infinities, signed zero and invalid weight positions |
+
+### What a passing campaign establishes
+
+Each family samples a particular domain. For example, `pert_tail` varies the mode, support, lower cut and concentration (1 to 7). The normal family varies the draw at fixed cuts. The NB2 family uses means from 0.1 to 100 and dispersions from 0.01 to about 2. The differential checks do not establish accuracy for arbitrarily large counts, near-zero dispersions or every truncation interval.
+
+The contract families check whether construction succeeds and which error is returned. They do not check the law of the generated values. In particular, gamma and beta sampling rely on separate moment and support checks. Likewise, the Python PCG model covers bounded draws, while separate known-answer vectors and models cover Xoshiro and Philox.
+
+An accurate result at a single point can still reverse order with a nearby result. Run the `distribution-cdf-quantile-inversion` property alongside differential checks to exercise ordered pairs. Keep both the exact failure and an independent reference value when reducing a regression.
 
 ### Reproduce a failure
 

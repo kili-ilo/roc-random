@@ -8,6 +8,7 @@ Answers :: [].{
 		Normal({ u : F64, upper : F64, lower : F64, mixed : F64, log_upper : F64 }),
 		Truncated({ u : F64, triangle : F64, exponential : F64 }),
 		Pert({ mode : F64, lambda : F64, u : F64, x : F64 }),
+		PertTail({ lo : F64, mode : F64, hi : F64, lambda : F64, cut : F64, u : F64, x : F64, p : F64 }),
 		IncBeta({ a : F64, b : F64, x : F64, p : F64 }),
 		Poisson(Count),
 		Binomial(Count),
