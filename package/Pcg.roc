@@ -432,47 +432,23 @@ Pcg :: [].{
 		}
 	}
 
-	## `Generator` for an `F32` in `[lo, hi)` (excluding `hi`).
+	## Draw a float in `[lo, hi)`. NaN and infinite bounds give
+	## `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
 	##
 	## ```roc
-	## opacity = Pcg.f32(0.0, 1.0)
+	## opacity = Pcg.f32(0.0, 1.0)?
 	## ```
-	f32 : F32, F32 -> Generator(F32)
-	f32 = |lo, hi| {
-		input_is_valid = Core.is_valid_f32_bounds(lo, hi)
-		expect input_is_valid
+	f32 : F32, F32 -> Try(Generator(F32), [NonFiniteBounds, EmptyRange])
+	f32 = |lo, hi| Core.f32_with(lo, hi, half_open_f32)
 
-		|state| {
-			{ value: rand, state: next_state } = u32(state)
-			if (!input_is_valid) return { value: lo, state: next_state }
-
-			float_1_to_2 = F32.from_bits(U32.bitwise_or(one_f32_bits, U32.bitwise_and(rand, 0x007f_ffff)))
-			ratio = float_1_to_2 - 1.0
-
-			{ value: Core.scale_ratio_f32(lo, hi, ratio), state: next_state }
-		}
-	}
-
-	## `Generator` for an `F64` in `[lo, hi)` (excluding `hi`).
+	## Draw a float in `[lo, hi)`. NaN and infinite bounds give
+	## `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
 	##
 	## ```roc
-	## angle = Pcg.f64(0.0, 360.0)
+	## angle = Pcg.f64(0.0, 360.0)?
 	## ```
-	f64 : F64, F64 -> Generator(F64)
-	f64 = |lo, hi| {
-		input_is_valid = Core.is_valid_f64_bounds(lo, hi)
-		expect input_is_valid
-
-		|state| {
-			{ value: rand, state: next_state } = u64(state)
-			if (!input_is_valid) return { value: lo, state: next_state }
-
-			float_1_to_2 = F64.from_bits(U64.bitwise_or(one_f64_bits, U64.bitwise_and(rand, 0x000f_ffff_ffff_ffff)))
-			ratio = float_1_to_2 - 1.0
-
-			{ value: Core.scale_ratio_f64(lo, hi, ratio), state: next_state }
-		}
-	}
+	f64 : F64, F64 -> Try(Generator(F64), [NonFiniteBounds, EmptyRange])
+	f64 = |lo, hi| Core.f64_with(lo, hi, half_open_f64)
 
 	## `Generator` for an `F64` strictly inside `(0.0, 1.0)` on the exact
 	## midpoints `[2^-53, 1 - 2^-53]`.
@@ -507,13 +483,14 @@ Pcg :: [].{
 
 	## Randomly choose from a non-empty collection of weighted items.
 	## All-zero weights give uniform choice. Positive infinities give uniform
-	## choice among those entries. Negative and NaN weights crash.
+	## choice among those entries. The first invalid weight gives
+	## `Err(NegativeWeight(index))` or `Err(NaNWeight(index))`. Indices start at zero.
 	##
 	## ```roc
-	## rarity = Pcg.choice_weighted(("Common", 7.0), [("Rare", 1.0)])
+	## rarity = Pcg.choice_weighted(("Common", 7.0), [("Rare", 1.0)])?
 	## ```
-	choice_weighted : (a, F64), List((a, F64)) -> Generator(a)
-	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, f64, u64_exclusive_range_unbiased)
+	choice_weighted : (a, F64), List((a, F64)) -> Try(Generator(a), [NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, half_open_f64, u64_exclusive_range_unbiased)
 
 	## Randomly choose from a list of weighted items, returning `Err(ListWasEmpty)` if empty.
 	## The same weight rules as `choice_weighted` apply.
@@ -521,8 +498,8 @@ Pcg :: [].{
 	## ```roc
 	## terrain = Pcg.choice_weighted_try([("Water", 7.0), ("Land", 3.0)])?
 	## ```
-	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty])
-	choice_weighted_try = |items| Core.choice_weighted_try_with(items, f64, u64_exclusive_range_unbiased)
+	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty, NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted_try = |items| Core.choice_weighted_try_with(items, half_open_f64, u64_exclusive_range_unbiased)
 }
 
 # PCG internals ----------------------------------------------------------------
@@ -596,11 +573,11 @@ bounded_i32_helper = |x, y| {
 	}
 }
 
-one_f32_bits : U32
-one_f32_bits = 0x3f80_0000
+half_open_f32 : Pcg.Generator(F32)
+half_open_f32 = Core.map(Pcg.u32, Core.pcg_f32)
 
-one_f64_bits : U64
-one_f64_bits = 0x3ff0_0000_0000_0000
+half_open_f64 : Pcg.Generator(F64)
+half_open_f64 = Core.map(Pcg.u64, Core.pcg_f64)
 
 default_u32_permute_multiplier = 277_803_737
 
@@ -647,14 +624,9 @@ pcg_c_known_answer_test_generator = |state| {
 		ranks = ['A', '2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K']
 		suits = ['h', 'c', 'd', 's']
 
-		rank_char = match ranks.get((n // 4).to_u64()) {
-			Ok(char) => char
-			Err(OutOfBounds) => crash "rank out of bounds"
-		}
-		suit_char = match suits.get((n % 4).to_u64()) {
-			Ok(char) => char
-			Err(OutOfBounds) => crash "suit out of bounds"
-		}
+		# An invalid card makes the known-answer transcript differ.
+		rank_char = ranks.get((n // 4).to_u64()) ?? '?'
+		suit_char = suits.get((n % 4).to_u64()) ?? '?'
 
 		Str.from_utf8_lossy([rank_char, suit_char])
 	}
@@ -697,20 +669,13 @@ pcg_c_known_answer_test_generator = |state| {
 
 shuffle_with_u32 : List(a) -> Pcg.Generator(List(a))
 shuffle_with_u32 = |items|
-	|var $state| {
-		if (items.len() < 2) return { value: items, state: $state }
-
-		var $items = items
-		for i in (1..<items.len()).iter_rev() {
-			{ value: choice_i, state: $state } = Pcg.bounded_u32(0, i.to_u32_wrap())($state)
-			$items = match $items.swap(i, choice_i.to_u64()) {
-				Ok(l) => l
-				Err(OutOfBounds) => crash "error in `shuffle_with_u32`"
-			}
-		}
-
-		{ value: $items, state: $state }
-	}
+	Core.shuffle_with(
+		items,
+		|state, range| {
+			draw = Pcg.bounded_u32(0, (range - 1).to_u32_wrap())(state)
+			{ value: draw.value.to_u64(), state: draw.state }
+		},
+	)
 
 TestRound : {
 	u32_list : List(U32),

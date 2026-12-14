@@ -1088,6 +1088,21 @@ expect {
 	[0.125, 0.5, 0.875].all(|u| abs_f64(q(u) / 3e-12 - u) < 1e-14 and abs_f64(f(p(u)) - u) < 5.56e-5)
 }
 
+## Close probabilities at a truncation boundary must stay ordered even when
+## both inverse solutions fit inside the Newton solver's stopping tolerance.
+expect {
+	mean = 13312.0 / 327.68
+	std_dev = 0.25 + (46260.0 / 65535.0) * 9.75
+	lo = mean - std_dev
+	hi = mean + 2.0 * std_dev
+	mode = lo + 0.2 * (hi - lo)
+	cut = lo + 0.65 * (hi - lo)
+	q = Random.Advanced.Distributions.pert_quantile({ lo, mode, hi, lambda: 6.0, bounds: Above(cut) })?
+	low = q(midpoint_from_u64(0))
+	high = q(midpoint_from_u64(46260))
+	cut <= low and low <= high and high - cut < 1e-12
+}
+
 check_cdf_quantile_inversion! : InversionInput => Fuzz.Outcome
 check_cdf_quantile_inversion! = |input| {
 	cut = 0.5 + 6.5 * (input.mode_frac_raw.to_f64() / 255.0)

@@ -68,7 +68,9 @@ main! = |args| {
 	row!("u64", |_| run(Xoshiro.u64, x, |v| v), |_| run(Pcg.u64, p, |v| v))?
 	row!("bounded_u32(1, 6)", |_| run(Xoshiro.bounded_u32(1, 6), x, U32.to_u64), |_| run(Pcg.bounded_u32(1, 6), p, U32.to_u64))?
 	row!("bounded_u64(0, 10^12)", |_| run(Xoshiro.bounded_u64(0, 1_000_000_000_000), x, |v| v), |_| run(Pcg.bounded_u64(0, 1_000_000_000_000), p, |v| v))?
-	row!("f64(0, 1)", |_| run(Xoshiro.f64(0, 1), x, f64_bits), |_| run(Pcg.f64(0, 1), p, f64_bits))?
+	x_float = Xoshiro.f64(0, 1)?
+	p_float = Pcg.f64(0, 1)?
+	row!("f64(0, 1)", |_| run(x_float, x, f64_bits), |_| run(p_float, p, f64_bits))?
 	row!("bool", |_| run(Xoshiro.bool, x, |b| if (b) 1 else 0), |_| run(Pcg.bool, p, |b| if (b) 1 else 0))?
 	Ok({})
 }

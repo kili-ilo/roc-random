@@ -57,7 +57,7 @@ random_f64_workload = Bench.workload({
 	name: "random-f64-list",
 	cases: [250, 500, 1000, 2000, 4000],
 	setup: |n| n,
-	run: |n| Random.step(Random.init({ seed: 42 }), Random.list(Random.f64(0.0, 1.0), n)).value,
+	run: |n| Random.step(Random.init({ seed: 42 }), Random.list(unwrap_bench_gen(Random.f64(0.0, 1.0)), n)).value,
 	max_growth: Linear,
 })
 
@@ -271,7 +271,7 @@ choice_weighted_by_categories_workload = Bench.workload({
 		{ first: (0.U64, 1.0), rest: $rest, count: k }
 	},
 	run: |{ first, rest, .. }| {
-		gen = Random.choice_weighted(first, rest)
+		gen = unwrap_bench_gen(Random.choice_weighted(first, rest))
 		Random.step(Random.init({ seed: 42 }), Random.list(gen, 500)).value
 	},
 	measure: Bench.input(

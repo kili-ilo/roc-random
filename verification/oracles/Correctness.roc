@@ -210,6 +210,11 @@ finite64 = |bits| {
 	if (x.is_finite()) x else F64.from_bits(bits.bitwise_xor(0x0010_0000_0000_0000))
 }
 
+valid_float = |result| match result {
+	Ok(gen) => gen
+	Err(_) => crash "float generator rejected a valid range"
+}
+
 check_float_bounds! : FloatInput => Fuzz.Outcome
 check_float_bounds! = |input| {
 	a32 = finite32(input.a32_bits)
@@ -231,16 +236,27 @@ check_float_bounds! = |input| {
 		Star.mark!("adjacent positive endpoints")
 	}
 
+	gen32 = valid_float(Random.f32(lo32, hi32))
+	gen64 = valid_float(Random.f64(lo64, hi64))
+	match Random.f32(hi32, lo32) {
+		Err(EmptyRange) => {}
+		_ => crash "f32 missed a reversed range"
+	}
+	match Random.f64(lo64, lo64) {
+		Err(EmptyRange) => {}
+		_ => crash "f64 missed an empty range"
+	}
+
 	for algorithm in [Xoshiro, Pcg, Philox] {
 		var $state = Random.init({ seed: input.seed, algorithm })
 
 		for _ in 0.U64..<8 {
-			{ value: v32, state: $state } = Random.step($state, Random.f32(lo32, hi32))
+			{ value: v32, state: $state } = Random.step($state, gen32)
 			if !(v32.is_finite() and v32 >= lo32 and v32 < hi32) {
 				crash "f32 violated [lo, hi): value=${v32.to_str()}, lo=${lo32.to_str()}, hi=${hi32.to_str()}"
 			}
 
-			{ value: v64, state: $state } = Random.step($state, Random.f64(lo64, hi64))
+			{ value: v64, state: $state } = Random.step($state, gen64)
 			if !(v64.is_finite() and v64 >= lo64 and v64 < hi64) {
 				crash "f64 violated [lo, hi): value=${v64.to_str()}, lo=${lo64.to_str()}, hi=${hi64.to_str()}"
 			}
@@ -464,10 +480,21 @@ check_choice = |input| {
 		crash "choice_try([]) did not return Err(ListWasEmpty)"
 	}
 
-	empty_weighted : Try(Random.Generator(U8), [ListWasEmpty])
+	empty_weighted : Try(Random.Generator(U8), [ListWasEmpty, NegativeWeight(U64), NaNWeight(U64)])
 	empty_weighted = Random.choice_weighted_try([])
-	if !empty_weighted.is_err() {
-		crash "choice_weighted_try([]) did not return Err(ListWasEmpty)"
+	match empty_weighted {
+		Err(ListWasEmpty) => {}
+		_ => crash "choice_weighted_try([]) did not return Err(ListWasEmpty)"
+	}
+	weights = input.rest.map(|item| (item, 1.0))
+	bad_index = 1 + weights.len()
+	match Random.choice_weighted((input.first, 0.0), weights.append((input.first, -1.0))) {
+		Err(NegativeWeight(i)) if i == bad_index => {}
+		_ => crash "choice_weighted missed a negative weight or reported the wrong index"
+	}
+	match Random.choice_weighted_try(weights.append((input.first, F64.nan))) {
+		Err(NaNWeight(i)) if i == weights.len() => {}
+		_ => crash "choice_weighted_try missed a NaN or reported the wrong index"
 	}
 
 	all_items = [input.first].concat(input.rest)
@@ -491,13 +518,17 @@ check_choice = |input| {
 		}
 
 		# Zero-weight item is never chosen when a positive-weight item exists
-		weighted_gen =
+		weighted_result =
 			if input.zero_first {
 				Random.choice_weighted((Zero, 0.0), [(PosA, 1.0), (PosB, 2.5), (ZeroTail, 0.0)])
 			} else {
 				Random.choice_weighted((PosA, 1.0), [(Zero, 0.0), (PosB, 2.5), (ZeroTail, 0.0)])
 			}
 
+		weighted_gen = match weighted_result {
+			Ok(g) => g
+			Err(_) => crash "choice_weighted rejected valid weights"
+		}
 		picks = Random.step(state, Random.list(weighted_gen, 16)).value
 		for pick in picks {
 			if pick == Zero or pick == ZeroTail {
@@ -507,11 +538,14 @@ check_choice = |input| {
 
 		# Equal weights give an exact 1/2 split even at the ends of the
 		# exponent range. Feed the same state to an independent threshold.
-		draw = Random.step(state, Random.f64(0.0, 1.0))
+		draw = Random.step(state, valid_float(Random.f64(0.0, 1.0)))
 		expected = if (draw.value < 0.5) A else B
 		scale_bits = input.seed.bitwise_and(0x7fff_ffff_ffff_ffff).bitwise_or(1)
 		for w in [F64.from_bits(1), 1e-300, 1.0, finite64(scale_bits), 1e308, F64.highest, F64.infinity] {
-			gen = Random.choice_weighted((A, w), [(Zero, 0.0), (B, w), (Zero, 0.0)])
+			gen = match Random.choice_weighted((A, w), [(Zero, 0.0), (B, w), (Zero, 0.0)]) {
+				Ok(g) => g
+				Err(_) => crash "choice_weighted rejected equal positive weights"
+			}
 			if Random.step(state, gen) != { value: expected, state: draw.state } {
 				crash "choice_weighted failed scale invariance at w=${w.to_str()}"
 			}
@@ -564,7 +598,7 @@ check_parity_and_allocs! = |input| {
 	if Random.step(r_x, Random.bounded_u64(1, 1000)).value != Random.Advanced.Xoshiro.step(a_x, Random.Advanced.Xoshiro.bounded_u64(1, 1000)).value {
 		crash "Random default bounded_u64 disagreed with Random.Advanced.Xoshiro"
 	}
-	if F64.to_bits(Random.step(r_x, Random.f64(0.0, 1.0)).value) != F64.to_bits(Random.Advanced.Xoshiro.step(a_x, Random.Advanced.Xoshiro.f64(0.0, 1.0)).value) {
+	if F64.to_bits(Random.step(r_x, valid_float(Random.f64(0.0, 1.0))).value) != F64.to_bits(Random.Advanced.Xoshiro.step(a_x, valid_float(Random.Advanced.Xoshiro.f64(0.0, 1.0))).value) {
 		crash "Random default f64 disagreed with Random.Advanced.Xoshiro"
 	}
 
@@ -581,7 +615,7 @@ check_parity_and_allocs! = |input| {
 	if Random.step(r_p, Random.bool).value != Random.Advanced.Pcg.step(a_p, Random.Advanced.Pcg.bool).value {
 		crash "Random Pcg bool disagreed with Random.Advanced.Pcg"
 	}
-	if F64.to_bits(Random.step(r_p, Random.f64(0.0, 1.0)).value) != F64.to_bits(Random.Advanced.Pcg.step(a_p, Random.Advanced.Pcg.f64(0.0, 1.0)).value) {
+	if F64.to_bits(Random.step(r_p, valid_float(Random.f64(0.0, 1.0))).value) != F64.to_bits(Random.Advanced.Pcg.step(a_p, valid_float(Random.Advanced.Pcg.f64(0.0, 1.0))).value) {
 		crash "Random Pcg f64 disagreed with Random.Advanced.Pcg"
 	}
 
@@ -601,7 +635,7 @@ check_parity_and_allocs! = |input| {
 	if Random.step(r_ph, Random.bounded_u64(1, 1000)).value != Random.Advanced.Philox.step(a_ph, Random.Advanced.Philox.bounded_u64(1, 1000)).value {
 		crash "Random Philox bounded_u64 disagreed with Random.Advanced.Philox"
 	}
-	if F64.to_bits(Random.step(r_ph, Random.f64(0.0, 1.0)).value) != F64.to_bits(Random.Advanced.Philox.step(a_ph, Random.Advanced.Philox.f64(0.0, 1.0)).value) {
+	if F64.to_bits(Random.step(r_ph, valid_float(Random.f64(0.0, 1.0))).value) != F64.to_bits(Random.Advanced.Philox.step(a_ph, valid_float(Random.Advanced.Philox.f64(0.0, 1.0))).value) {
 		crash "Random Philox f64 disagreed with Random.Advanced.Philox"
 	}
 

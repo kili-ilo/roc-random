@@ -13,7 +13,9 @@ ROC = os.environ.get("ROC", "roc")
 MUTATIONS = [
     ("Random", "if (mixed == seed)", "if (mixed == seed and stream == 0)"),
     ("Random", "group = stream.shr_zf_wrap(31)", "group = stream.shr_zf_wrap(32)"),
-    ("Core", "if $pos_count == 0 {", "if !$total_weight.is_finite() or $pos_count == 0 {"),
+    ("Core", "rescale = !$total_weight.is_finite()", "rescale = False"),
+    ("Core", "Err(NegativeWeight(index))", "Err(NegativeWeight(0))"),
+    ("Core", "Err(NaNWeight(index))", "Err(NegativeWeight(index))"),
     ("Core", "if u < val {", "if u <= val {"),
     ("Distributions", "Math.norm_inv_cdf(q) ?? 0.0", "Math.norm_inv_cdf(max_f64(q, u_min)) ?? 0.0"),
 ]

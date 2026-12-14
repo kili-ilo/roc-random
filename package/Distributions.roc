@@ -57,24 +57,10 @@ Distributions :: [].{
 		## ```
 		generator : CountTable, Generator(state, F64) -> Generator(state, U64)
 		generator = |CountTable.({ lo, hi, n_low, cdf }), open_f64| {
-			last_idx = cdf.len() - 1
 			|state| {
 				{ value: u, state: next_state } = open_f64(state)
-				var $b_lo = 0.U64
-				var $b_hi = last_idx
-				while $b_lo < $b_hi {
-					mid = $b_lo + ($b_hi - $b_lo) // 2
-					val = match cdf.get(mid) {
-						Ok(v) => v
-						Err(OutOfBounds) => crash "Distributions.CountTable.generator: midpoint out of bounds"
-					}
-					if u < val {
-						$b_hi = mid
-					} else {
-						$b_lo = mid + 1
-					}
-				}
-				{ value: clamp_u64(n_low + $b_lo, lo, hi), state: next_state }
+				index = Core.upper_bound_f64(cdf, u)
+				{ value: clamp_u64(n_low + index, lo, hi), state: next_state }
 			}
 		}
 
@@ -89,10 +75,7 @@ Distributions :: [].{
 			if n < n_low {
 				0.0
 			} else {
-				match cdf.get(n - n_low) {
-					Ok(v) => v
-					Err(OutOfBounds) => 1.0
-				}
+				Core.cdf_at_index(cdf, n - n_low)
 			}
 
 		## Return the lowest count retained in the table after truncation.
@@ -1297,32 +1280,16 @@ Distributions :: [].{
 		}
 
 		cum = $cum
-		gens = $gens
-		last_idx = pos_count - 1
-
-		Ok(
-			|state| {
-				{ value: u, state: state2 } = open_f64(state)
-				var $b_lo = 0.U64
-				var $b_hi = last_idx
-				while $b_lo < $b_hi {
-					mid = $b_lo + ($b_hi - $b_lo) // 2
-					val = match cum.get(mid) {
-						Ok(v) => v
-						Err(OutOfBounds) => crash "Distributions.weighted: midpoint out of bounds"
-					}
-					if u < val {
-						$b_hi = mid
-					} else {
-						$b_lo = mid + 1
-					}
-				}
-				match gens.get($b_lo) {
-					Ok(gen) => gen(state2)
-					Err(OutOfBounds) => crash "Distributions.weighted: index out of bounds"
-				}
-			},
-		)
+		match $gens {
+			[] => Err(InvalidWeights)
+			[.. as prefix, last] => Ok(
+				|state| {
+					{ value: u, state: state2 } = open_f64(state)
+					gen = prefix.get(Core.upper_bound_f64(cum, u)) ?? last
+					gen(state2)
+				},
+			)
+		}
 	}
 
 	## Sample from a list of weighted generators, returning `Err(ListWasEmpty)` if the
@@ -1331,7 +1298,7 @@ Distributions :: [].{
 	## ```roc
 	## entries = [
 	##     { weight: 3.0, generator: Random.static(0.0) },
-	##     { weight: 1.0, generator: Random.f64(1.0, 10.0) },
+	##     { weight: 1.0, generator: Random.f64(1.0, 10.0)? },
 	## ]
 	## rain_mm = Distributions.weighted_try(Random.unit_open_f64, entries)?
 	## ```
@@ -1665,8 +1632,11 @@ pert_quantile_at = |params, raw_u| {
 		General => {}
 	}
 	p = f_lo + u * mass
+	# Very close to a truncation cut, the change in the target can be
+	# smaller than Newton's relative stopping tolerance.
+	near_cut = (t_lo > lo and u < 1e-12) or (t_hi < hi and 1.0 - u < 1e-12)
 	x = if p <= 0.5 {
-		t = beta_inv_cdf(p, alpha, beta_param, log_beta, (t_lo - lo) / span, (t_hi - lo) / span)
+		t = beta_inv_cdf(p, alpha, beta_param, log_beta, (t_lo - lo) / span, (t_hi - lo) / span, near_cut)
 		lo + span * t
 	} else {
 		q = s_hi + (1.0 - u) * mass
@@ -1676,7 +1646,7 @@ pert_quantile_at = |params, raw_u| {
 			t = 0.0 - Math.expm1((Math.ln(q) ?? -(F64.infinity)) / beta_param)
 			lo + span * t
 		} else {
-			s = beta_inv_cdf(q, beta_param, alpha, log_beta, (hi - t_hi) / span, (hi - t_lo) / span)
+			s = beta_inv_cdf(q, beta_param, alpha, log_beta, (hi - t_hi) / span, (hi - t_lo) / span, near_cut)
 			hi - span * s
 		}
 	}
@@ -1812,14 +1782,31 @@ beta_unit_gen = |open_f64, alpha, beta_param|
 	}
 
 # Safeguarded Newton-bisection inverse of I_x(a, b) = target on [x_lo, x_hi] subset [0, 1].
-beta_inv_cdf : F64, F64, F64, F64, F64, F64 -> F64
-beta_inv_cdf = |target, a, b, log_beta, x_lo, x_hi| {
+beta_inv_cdf : F64, F64, F64, F64, F64, F64, Bool -> F64
+beta_inv_cdf = |target, a, b, log_beta, x_lo, x_hi, near_cut| {
 	# Endpoint modes have exact inverse formulas. Use expm1 for a left mode.
 	if a == 1.0 {
 		return 0.0 - Math.expm1((Math.log1p(0.0 - target) ?? -(F64.infinity)) / b)
 	}
 	if b == 1.0 {
 		return Math.exp((Math.ln(target) ?? -(F64.infinity)) / a)
+	}
+	if near_cut {
+		# A fixed bisection tree sends ordered targets to ordered leaves.
+		# Non-negative F64 bit patterns are ordered, so even a subnormal
+		# endpoint takes at most 62 steps to reach adjacent values.
+		# A bound equal to the endpoint can yield negative zero.
+		var $left = if (x_lo == 0.0) 0.U64 else x_lo.to_bits()
+		var $right = x_hi.to_bits()
+		while $right > $left + 1 {
+			mid = $left + ($right - $left) // 2
+			if Math.inc_beta(F64.from_bits(mid), a, b) < target {
+				$left = mid
+			} else {
+				$right = mid
+			}
+		}
+		return F64.from_bits($right)
 	}
 	var $lo = x_lo
 	var $hi = x_hi
@@ -2023,7 +2010,7 @@ build_count_table = |family, lo, hi| {
 		threshold = if (1.0 - rounded > survival) F64.from_bits(rounded.to_bits() + 1) else rounded
 		$cdf = match $cdf.set(downs_len + $right, threshold) {
 			Ok(next) => next
-			Err(_) => crash "count table upper tail outside support"
+			Err(OutOfBounds) => return Err(SupportTooWide)
 		}
 	}
 

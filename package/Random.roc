@@ -623,21 +623,23 @@ Random :: [].{
 	bounded_i64 : I64, I64 -> Generator(I64)
 	bounded_i64 = |x, y| dispatch(Xoshiro.bounded_i64(x, y), Pcg.bounded_i64(x, y), Philox.bounded_i64(x, y))
 
-	## Draw a float in `[lo, hi)`. Both bounds must be finite and `lo < hi`.
+	## Draw a float in `[lo, hi)`. NaN and infinite bounds give
+	## `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
 	##
 	## ```roc
-	## opacity = Random.f32(0.0, 1.0)
+	## opacity = Random.f32(0.0, 1.0)?
 	## ```
-	f32 : F32, F32 -> Generator(F32)
-	f32 = |lo, hi| dispatch(Xoshiro.f32(lo, hi), Pcg.f32(lo, hi), Philox.f32(lo, hi))
+	f32 : F32, F32 -> Try(Generator(F32), [NonFiniteBounds, EmptyRange])
+	f32 = |lo, hi| Core.f32_with(lo, hi, half_open_f32)
 
-	## Draw a float in `[lo, hi)`. Both bounds must be finite and `lo < hi`.
+	## Draw a float in `[lo, hi)`. NaN and infinite bounds give
+	## `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
 	##
 	## ```roc
-	## angle = Random.f64(0.0, 360.0)
+	## angle = Random.f64(0.0, 360.0)?
 	## ```
-	f64 : F64, F64 -> Generator(F64)
-	f64 = |lo, hi| dispatch(Xoshiro.f64(lo, hi), Pcg.f64(lo, hi), Philox.f64(lo, hi))
+	f64 : F64, F64 -> Try(Generator(F64), [NonFiniteBounds, EmptyRange])
+	f64 = |lo, hi| Core.f64_with(lo, hi, half_open_f64)
 
 	## Draw a midpoint in `[2^-53, 1 - 2^-53]`. Both 0 and 1 are excluded,
 	## so you can pass the result to a logarithm or an inverse CDF.
@@ -794,7 +796,7 @@ Random :: [].{
 	## ```roc
 	## rain_mm = Random.weighted(
 	##     { weight: 3.0, generator: Random.static(0.0) },
-	##     [{ weight: 1.0, generator: Random.f64(1.0, 10.0) }],
+	##     [{ weight: 1.0, generator: Random.f64(1.0, 10.0)? }],
 	## )?
 	## ```
 	weighted : { weight : F64, generator : Generator(a) }, List({ weight : F64, generator : Generator(a) }) -> Try(Generator(a), [InvalidWeights])
@@ -819,23 +821,7 @@ Random :: [].{
 	## suit = Random.choice("Hearts", ["Diamonds", "Clubs", "Spades"])
 	## ```
 	choice : a, List(a) -> Generator(a)
-	choice = |first, rest| {
-		index_gen = bounded_u64(0, rest.len())
-
-		|state| {
-			{ value: choice_index, state: next_state } = index_gen(state)
-			value =
-				if choice_index == 0 {
-					first
-				} else {
-					match rest.get(choice_index - 1) {
-						Ok(item) => item
-						Err(OutOfBounds) => crash "Random.choice: index out of bounds"
-					}
-				}
-			{ value, state: next_state }
-		}
-	}
+	choice = |first, rest| Core.choice_with(first, rest, |range| bounded_u64(0, range - 1))
 
 	## Choose uniformly from `items`, returning `Err(ListWasEmpty)` if empty.
 	##
@@ -852,13 +838,14 @@ Random :: [].{
 	## Select a value by relative weight in `O(log K)` time per draw.
 	## With all weights zero, every value has the same chance. Positive
 	## infinite weights split the draw equally and exclude finite weights.
-	## Negative or NaN weights crash.
+	## The first invalid weight gives
+	## `Err(NegativeWeight(index))` or `Err(NaNWeight(index))`. Indices start at zero.
 	##
 	## ```roc
-	## rarity = Random.choice_weighted(("Common", 7.0), [("Rare", 1.0)])
+	## rarity = Random.choice_weighted(("Common", 7.0), [("Rare", 1.0)])?
 	## ```
-	choice_weighted : (a, F64), List((a, F64)) -> Generator(a)
-	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, f64, below_u64)
+	choice_weighted : (a, F64), List((a, F64)) -> Try(Generator(a), [NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, half_open_f64, below_u64)
 
 	## Choose from a list of weighted items, returning `Err(ListWasEmpty)` if empty.
 	## The same weight rules as `choice_weighted` apply.
@@ -866,12 +853,8 @@ Random :: [].{
 	## ```roc
 	## terrain = Random.choice_weighted_try([("Water", 7.0), ("Land", 3.0)])?
 	## ```
-	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty])
-	choice_weighted_try = |items|
-		match items {
-			[] => Err(ListWasEmpty)
-			[first, .. as rest] => Ok(choice_weighted(first, rest))
-		}
+	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty, NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted_try = |items| Core.choice_weighted_try_with(items, half_open_f64, below_u64)
 }
 
 # Internal helpers -------------------------------------------------------------
@@ -893,6 +876,12 @@ dispatch = |xoshiro_gen, pcg_gen, philox_gen|
 				{ value, state: Random.State.(Philox(state)) }
 			}
 		}
+
+half_open_f32 : Random.Generator(F32)
+half_open_f32 = dispatch(Core.map(Xoshiro.u64, Core.high_f32), Core.map(Pcg.u32, Core.pcg_f32), Core.map(Philox.u64, Core.high_f32))
+
+half_open_f64 : Random.Generator(F64)
+half_open_f64 = dispatch(Core.map(Xoshiro.u64, Core.high_f64), Core.map(Pcg.u64, Core.pcg_f64), Core.map(Philox.u64, Core.high_f64))
 
 below_u64 : U64 -> Random.Generator(U64)
 below_u64 = |range|
@@ -1117,14 +1106,37 @@ expect {
 	True
 }
 
+## Reject invalid ranges when building a float generator, before consuming state.
+expect {
+	nonfinite32 = match Random.f32(F32.nan, 1.0) {
+		Err(NonFiniteBounds) => True
+		_ => False
+	}
+	nonfinite64 = match Random.f64(0.0, F64.infinity) {
+		Err(NonFiniteBounds) => True
+		_ => False
+	}
+	empty32 = match Random.f32(0.0, -0.0) {
+		Err(EmptyRange) => True
+		_ => False
+	}
+	empty64 = match Random.f64(2.0, 1.0) {
+		Err(EmptyRange) => True
+		_ => False
+	}
+	nonfinite32 and nonfinite64 and empty32 and empty64
+}
+
 ## Float generators stay within [lo, hi) for all algorithms.
 expect {
+	gen32 = Random.f32(-0.1, 0.2)?
+	gen64 = Random.f64(-1000.0, 5000.0)?
 	check_floats = |algorithm|
 		test_many_seeds(
 			|s| {
 				st = Random.init({ seed: s, algorithm })
-				x32 = Random.step(st, Random.f32(-0.1, 0.2)).value
-				x64 = Random.step(st, Random.f64(-1000.0, 5000.0)).value
+				x32 = Random.step(st, gen32).value
+				x64 = Random.step(st, gen64).value
 				u = Random.step(st, Random.unit_open_f64).value
 				x32 >= -0.1 and x32 < 0.2 and x64 >= -1000.0 and x64 < 5000.0 and u > 0.0 and u < 1.0
 			},
@@ -1146,19 +1158,49 @@ expect {
 	)
 }
 
+## Both constructors report the first invalid weight at its zero-based index.
+expect {
+	first = match Random.choice_weighted((A, -1.0), [(B, F64.nan)]) {
+		Err(NegativeWeight(0)) => True
+		_ => False
+	}
+	later = match Random.choice_weighted_try([(A, F64.infinity), (B, 0.0), (C, F64.nan)]) {
+		Err(NaNWeight(2)) => True
+		_ => False
+	}
+	x = match Xoshiro.choice_weighted_try([(A, F64.nan)]) {
+		Err(NaNWeight(0)) => True
+		_ => False
+	}
+	p = match Pcg.choice_weighted((A, 0.0), [(B, -(F64.infinity))]) {
+		Err(NegativeWeight(1)) => True
+		_ => False
+	}
+	ph = match Philox.choice_weighted_try([(A, 0.0), (B, -1.0)]) {
+		Err(NegativeWeight(1)) => True
+		_ => False
+	}
+	first and later and x and p and ph
+}
+
 ## choice, choice_try, choice_weighted, and choice_weighted_try handle empty lists, zero weights, and all-zero fallback.
 expect {
 	empty_try : Try(Random.Generator(U8), [ListWasEmpty])
 	empty_try = Random.choice_try([])
-	empty_weighted : Try(Random.Generator(U8), [ListWasEmpty])
+	empty_weighted : Try(Random.Generator(U8), [ListWasEmpty, NegativeWeight(U64), NaNWeight(U64)])
 	empty_weighted = Random.choice_weighted_try([])
 
 	picked = Random.list(Random.choice(A, [B, C]), 100)(Random.init({ seed: 0 })).value |> Set.from_list
-	weighted = Random.list(Random.choice_weighted((A, 0.0), [(B, 1.0), (C, 1.0)]), 100)(Random.init({ seed: 0 })).value |> Set.from_list
-	all_zero = Random.list(Random.choice_weighted((A, 0.0), [(B, 0.0)]), 20)(Random.init({ seed: 0 })).value |> Set.from_list
+	weighted = Random.list(Random.choice_weighted((A, 0.0), [(B, 1.0), (C, 1.0)])?, 100)(Random.init({ seed: 0 })).value |> Set.from_list
+	all_zero = Random.list(Random.choice_weighted((A, 0.0), [(B, 0.0)])?, 20)(Random.init({ seed: 0 })).value |> Set.from_list
 
 	empty_try.is_err()
-		and empty_weighted.is_err()
+		and (
+			match empty_weighted {
+				Err(ListWasEmpty) => True
+				_ => False
+			}
+		)
 		and [A, B, C].all(|x| picked.contains(x))
 		and !(weighted.contains(A))
 		and weighted.contains(B)
@@ -1253,8 +1295,8 @@ expect {
 			and Random.shuffle(items)(rx).value == Xoshiro.shuffle(items)(ax).value
 			and Random.list(Random.choice(0.U64, items), 16)(rx).value == Xoshiro.list(Xoshiro.choice(0.U64, items), 16)(ax).value
 			and Random.step(rx, Random.choice(99.U64, [])).state == Random.from_xoshiro(Xoshiro.step(ax, Xoshiro.choice(99.U64, [])).state)
-			and Random.list(Random.choice_weighted((0.U64, 0.5), weights), 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 0.5), weights), 16)(ax).value
-			and Random.list(Random.choice_weighted((0.U64, 1.0), all_pos_weights), 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 1.0), all_pos_weights), 16)(ax).value
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 0.5), weights)?, 16)(ax).value
+			and Random.list(Random.choice_weighted((0.U64, 1.0), all_pos_weights)?, 16)(rx).value == Xoshiro.list(Xoshiro.choice_weighted((0.U64, 1.0), all_pos_weights)?, 16)(ax).value
 
 	p_ok =
 		Random.list(Random.bounded_u8(1, 6), 16)(rp).value == Pcg.list(Pcg.bounded_u8(1, 6), 16)(ap).value
@@ -1269,7 +1311,7 @@ expect {
 			and Random.shuffle(items)(rp).value == Pcg.shuffle(items)(ap).value
 			and Random.list(Random.choice(0.U64, items), 16)(rp).value == Pcg.list(Pcg.choice(0.U64, items), 16)(ap).value
 			and Random.step(rp, Random.choice(99.U64, [])).state == Random.from_pcg(Pcg.step(ap, Pcg.choice(99.U64, [])).state)
-			and Random.list(Random.choice_weighted((0.U64, 0.5), weights), 16)(rp).value == Pcg.list(Pcg.choice_weighted((0.U64, 0.5), weights), 16)(ap).value
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rp).value == Pcg.list(Pcg.choice_weighted((0.U64, 0.5), weights)?, 16)(ap).value
 
 	ph_ok =
 		Random.list(Random.bounded_u8(1, 6), 16)(rph).value == Philox.list(Philox.bounded_u8(1, 6), 16)(aph).value
@@ -1284,7 +1326,7 @@ expect {
 			and Random.shuffle(items)(rph).value == Philox.shuffle(items)(aph).value
 			and Random.list(Random.choice(0.U64, items), 16)(rph).value == Philox.list(Philox.choice(0.U64, items), 16)(aph).value
 			and Random.step(rph, Random.choice(99.U64, [])).state == Random.from_philox(Philox.step(aph, Philox.choice(99.U64, [])).state)
-			and Random.list(Random.choice_weighted((0.U64, 0.5), weights), 16)(rph).value == Philox.list(Philox.choice_weighted((0.U64, 0.5), weights), 16)(aph).value
+			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rph).value == Philox.list(Philox.choice_weighted((0.U64, 0.5), weights)?, 16)(aph).value
 
 	x_ok and p_ok and ph_ok
 }

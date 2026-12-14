@@ -4,6 +4,16 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
+echo "Checking package sources for the forbidden word 'crash'..."
+# Include nested modules and inline tests. Only grep status 1 means no hits.
+if grep -rnw --include='*.roc' -- 'crash' package; then
+    echo "Return a typed error for invalid inputs in package code." >&2
+    exit 1
+else
+    status=$?
+    if [ "$status" -ne 1 ]; then exit "$status"; fi
+fi
+
 ROC_BIN="${ROC:-roc}"
 
 if [ -n "${ROC_RANDOM_TMPDIR:-}" ]; then

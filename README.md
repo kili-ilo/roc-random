@@ -45,6 +45,7 @@ sample = Random.step(Random.init({ seed: 42 }), { latency_ms, arrivals }.Random)
 
 | What you need | Use on `Random` |
 | --- | --- |
+| A uniform float in `[lo, hi)` | `f32(lo, hi)?`, `f64(lo, hi)?` |
 | A probability strictly between 0 and 1 | `unit_open_f64` |
 | A measurement around a mean | `normal`, `standard_normal` |
 | A positive measurement with a long right tail | `log_normal` |
@@ -53,20 +54,25 @@ sample = Random.step(Random.init({ seed: 42 }), { latency_ms, arrivals }.Random)
 | A yes/no trial or the number of failures before success | `bernoulli`, `geometric` |
 | A count of events or successes | `poisson`, `binomial` |
 
+For `f32` and `f64`, NaN or infinite bounds give `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
+
 ### Weighted choices
 
 `choice_weighted` selects a **value**. `weighted` selects a **generator** and then runs it.
 
 ```roc
-weather = Random.choice_weighted(("Dry", 3.0), [("Wet", 1.0)])
+weather = Random.choice_weighted(("Dry", 3.0), [("Wet", 1.0)])?
 
 rain_mm = Random.weighted(
     { weight: 3.0, generator: Random.static(0.0) },
-    [{ weight: 1.0, generator: Random.f64(1.0, 10.0) }],
+    [{ weight: 1.0, generator: Random.f64(1.0, 10.0)? }],
 )?
 ```
 
-Weights are relative. If they all equal zero, `choice_weighted` picks uniformly and `weighted` returns `Err(InvalidWeights)`.
+Weights are relative. Both constructors check them once, before the first draw.
+
+- `choice_weighted` reports the first invalid weight as `Err(NegativeWeight(index))` or `Err(NaNWeight(index))`, counting from zero. All-zero weights give a uniform choice. Positive infinities share the draw equally.
+- `weighted` requires finite, non-negative weights with a positive finite sum. Otherwise it returns `Err(InvalidWeights)`.
 
 For a list that might be empty, use `choice_weighted_try` or `weighted_try`. Both return `Err(ListWasEmpty)` on an empty list.
 

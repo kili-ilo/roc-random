@@ -416,47 +416,27 @@ Xoshiro :: [].{
 		}
 	}
 
-	## `Generator` for an `F32` in `[lo, hi)` (excluding `hi`).
+	## Draw a float in `[lo, hi)`. NaN and infinite bounds give
+	## `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
 	##
 	## Uses the upper 24 bits of one step, scaled by 2^-24.
 	##
 	## ```roc
-	## opacity = Xoshiro.f32(0.0, 1.0)
+	## opacity = Xoshiro.f32(0.0, 1.0)?
 	## ```
-	f32 : F32, F32 -> Generator(F32)
-	f32 = |lo, hi| {
-		input_is_valid = Core.is_valid_f32_bounds(lo, hi)
-		expect input_is_valid
+	f32 : F32, F32 -> Try(Generator(F32), [NonFiniteBounds, EmptyRange])
+	f32 = |lo, hi| Core.f32_with(lo, hi, half_open_f32)
 
-		|state| {
-			{ value: rand, state: next_state } = u64(state)
-			if (!input_is_valid) return { value: lo, state: next_state }
-
-			ratio = rand.shr_zf_wrap(40).to_f32() * two_pow_neg_24
-			{ value: Core.scale_ratio_f32(lo, hi, ratio), state: next_state }
-		}
-	}
-
-	## `Generator` for an `F64` in `[lo, hi)` (excluding `hi`).
+	## Draw a float in `[lo, hi)`. NaN and infinite bounds give
+	## `Err(NonFiniteBounds)`. Equal or reversed bounds give `Err(EmptyRange)`.
 	##
 	## Uses the upper 53 bits of one step, scaled by 2^-53.
 	##
 	## ```roc
-	## angle = Xoshiro.f64(0.0, 360.0)
+	## angle = Xoshiro.f64(0.0, 360.0)?
 	## ```
-	f64 : F64, F64 -> Generator(F64)
-	f64 = |lo, hi| {
-		input_is_valid = Core.is_valid_f64_bounds(lo, hi)
-		expect input_is_valid
-
-		|state| {
-			{ value: rand, state: next_state } = u64(state)
-			if (!input_is_valid) return { value: lo, state: next_state }
-
-			ratio = rand.shr_zf_wrap(11).to_f64() * two_pow_neg_53
-			{ value: Core.scale_ratio_f64(lo, hi, ratio), state: next_state }
-		}
-	}
+	f64 : F64, F64 -> Try(Generator(F64), [NonFiniteBounds, EmptyRange])
+	f64 = |lo, hi| Core.f64_with(lo, hi, half_open_f64)
 
 	## `Generator` for an `F64` strictly inside `(0.0, 1.0)` on the exact
 	## midpoints `[2^-53, 1 - 2^-53]`.
@@ -491,13 +471,14 @@ Xoshiro :: [].{
 
 	## Randomly choose from a non-empty collection of weighted items.
 	## All-zero weights give uniform choice. Positive infinities give uniform
-	## choice among those entries. Negative and NaN weights crash.
+	## choice among those entries. The first invalid weight gives
+	## `Err(NegativeWeight(index))` or `Err(NaNWeight(index))`. Indices start at zero.
 	##
 	## ```roc
-	## rarity = Xoshiro.choice_weighted(("Common", 7.0), [("Rare", 1.0)])
+	## rarity = Xoshiro.choice_weighted(("Common", 7.0), [("Rare", 1.0)])?
 	## ```
-	choice_weighted : (a, F64), List((a, F64)) -> Generator(a)
-	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, f64, below)
+	choice_weighted : (a, F64), List((a, F64)) -> Try(Generator(a), [NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted = |first, rest| Core.choice_weighted_with(first, rest, half_open_f64, below)
 
 	## Randomly choose from a list of weighted items, returning `Err(ListWasEmpty)` if empty.
 	## The same weight rules as `choice_weighted` apply.
@@ -505,8 +486,8 @@ Xoshiro :: [].{
 	## ```roc
 	## terrain = Xoshiro.choice_weighted_try([("Water", 7.0), ("Land", 3.0)])?
 	## ```
-	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty])
-	choice_weighted_try = |items| Core.choice_weighted_try_with(items, f64, below)
+	choice_weighted_try : List((a, F64)) -> Try(Generator(a), [ListWasEmpty, NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted_try = |items| Core.choice_weighted_try_with(items, half_open_f64, below)
 }
 
 # xoshiro256++ and SplitMix64 internals ----------------------------------------
@@ -597,11 +578,11 @@ below_step = |var $state, range| {
 below : U64 -> Xoshiro.Generator(U64)
 below = |range| |state| below_step(state, range)
 
-two_pow_neg_53 : F64
-two_pow_neg_53 = F64.from_bits(0x3ca0_0000_0000_0000)
+half_open_f32 : Xoshiro.Generator(F32)
+half_open_f32 = Core.map(Xoshiro.u64, Core.high_f32)
 
-two_pow_neg_24 : F32
-two_pow_neg_24 = F32.from_bits(0x3380_0000)
+half_open_f64 : Xoshiro.Generator(F64)
+half_open_f64 = Core.map(Xoshiro.u64, Core.high_f64)
 
 # Tests ------------------------------------------------------------------------
 
@@ -667,9 +648,9 @@ expect {
 
 ## Known-answer tests for f64 and f32 match the C reference bit for bit.
 expect {
-	take(Xoshiro.f64(0.0, 1.0), Xoshiro.seed(42), 3)
+	take(Xoshiro.f64(0.0, 1.0)?, Xoshiro.seed(42), 3)
 		== [0.8143051451229099, 0.3188210400616611, 0.9838941681774888]
-		and take(Xoshiro.f32(0.0, 1.0), Xoshiro.seed(42), 3)
+		and take(Xoshiro.f32(0.0, 1.0)?, Xoshiro.seed(42), 3)
 			== [0.814305127, 0.318821013, 0.98389411]
 }
 
@@ -677,7 +658,7 @@ expect {
 expect {
 	lo = 1.0
 	hi = F64.from_bits(F64.to_bits(1.0) + 1)
-	take(Xoshiro.f64(lo, hi), Xoshiro.seed(0), 100).all(|x| x == lo)
+	take(Xoshiro.f64(lo, hi)?, Xoshiro.seed(0), 100).all(|x| x == lo)
 }
 
 ## jump and long_jump commute because both are linear polynomials in the transition matrix.

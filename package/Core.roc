@@ -63,7 +63,9 @@ Core :: [].{
 				{ value: choice_i, state: $state } = below_step($state, $i + 1)
 				$items = match $items.swap($i, choice_i) {
 					Ok(swapped) => swapped
-					Err(_) => crash "Core.shuffle_with: swap index out of bounds"
+					# A bad internal index invalidates the whole shuffle.
+					# Return the original permutation, never a partial result.
+					Err(OutOfBounds) => return { value: items, state: $state }
 				}
 				$i = $i - 1
 			}
@@ -77,15 +79,8 @@ Core :: [].{
 
 		|state| {
 			{ value: choice_index, state: next_state } = index_gen(state)
-			value =
-				if choice_index == 0 {
-					first
-				} else {
-					match rest.get(choice_index - 1) {
-						Ok(item) => item
-						Err(OutOfBounds) => crash "Core.choice_with: index out of bounds"
-					}
-				}
+			# Index zero denotes the separate head, just before rest[0].
+			value = rest.get(choice_index.minus_wrap(1)) ?? first
 			{ value, state: next_state }
 		}
 	}
@@ -97,27 +92,21 @@ Core :: [].{
 			[first, .. as rest] => Ok(choice_with(first, rest, below))
 		}
 
-	choice_weighted_with : (a, F64), List((a, F64)), (F64, F64 -> Generator(state, F64)), (U64 -> Generator(state, U64)) -> Generator(state, a)
-	choice_weighted_with = |first, rest, make_f64, below| {
+	choice_weighted_with : (a, F64), List((a, F64)), Generator(state, F64), (U64 -> Generator(state, U64)) -> Try(Generator(state, a), [NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted_with = |first, rest, unit_gen, below| {
 		first_weight = first.1
-		if !(first_weight >= 0.0) {
-			crash "choice_weighted requires non-negative weights"
-		}
+		check_weight(first_weight, 0)?
 		var $total_weight = first_weight
 		var $pos_count = if (first_weight > 0.0) 1.U64 else 0.U64
 
+		var $index = 1.U64
 		for (_, raw_weight) in rest {
-			if !(raw_weight >= 0.0) {
-				crash "choice_weighted requires non-negative weights"
-			}
+			check_weight(raw_weight, $index)?
+			$index = $index + 1
 			if raw_weight > 0.0 {
 				$total_weight = $total_weight + raw_weight
 				$pos_count = $pos_count + 1
 			}
-		}
-
-		if $pos_count == 0 {
-			return choice_with(first.0, rest.map(|(item, _)| item), below)
 		}
 
 		# Preserve the original rounding for finite sums. On overflow rescale
@@ -176,28 +165,28 @@ Core :: [].{
 			}
 		}
 
-		$cum = $cum.set(count - 1, 1.0) ?? $cum
-
-		items = $items
-		cum = $cum
-		unit_gen = make_f64(0.0, 1.0)
-
-		|state| {
-			{ value: u, state: next_state } = unit_gen(state)
-			picked = upper_bound_f64(cum, u)
-			value = match items.get(picked) {
-				Ok(item) => item
-				Err(OutOfBounds) => crash "Core.choice_weighted_with: index out of bounds"
+		# The last positive item owns the remaining interval. The search
+		# never reads the last threshold, so it need not round to exactly 1.
+		match $items {
+			[] => Ok(choice_with(first.0, rest.map(|(item, _)| item), below))
+			[.. as prefix, last] => {
+				cum = $cum
+				Ok(
+					|state| {
+						{ value: u, state: next_state } = unit_gen(state)
+						value = prefix.get(upper_bound_f64(cum, u)) ?? last
+						{ value, state: next_state }
+					},
+				)
 			}
-			{ value, state: next_state }
 		}
 	}
 
-	choice_weighted_try_with : List((a, F64)), (F64, F64 -> Generator(state, F64)), (U64 -> Generator(state, U64)) -> Try(Generator(state, a), [ListWasEmpty])
-	choice_weighted_try_with = |items, make_f64, below|
+	choice_weighted_try_with : List((a, F64)), Generator(state, F64), (U64 -> Generator(state, U64)) -> Try(Generator(state, a), [ListWasEmpty, NegativeWeight(U64), NaNWeight(U64)])
+	choice_weighted_try_with = |items, unit_gen, below|
 		match items {
 			[] => Err(ListWasEmpty)
-			[first, .. as rest] => Ok(choice_weighted_with(first, rest, make_f64, below))
+			[first, .. as rest] => Ok(choice_weighted_with(first, rest, unit_gen, below)?)
 		}
 
 	sort = |x, y|
@@ -249,11 +238,33 @@ Core :: [].{
 		}
 	}
 
-	is_valid_f32_bounds : F32, F32 -> Bool
-	is_valid_f32_bounds = |lo, hi| lo.is_finite() and hi.is_finite() and lo < hi
+	# Preserve each algorithm's half-open grid. PCG uses the low mantissa
+	# bits, while Xoshiro and Philox take the high bits of a 64-bit draw.
+	high_f32 : U64 -> F32
+	high_f32 = |raw| raw.shr_zf_wrap(40).to_f32() * F32.from_bits(0x3380_0000)
 
-	is_valid_f64_bounds : F64, F64 -> Bool
-	is_valid_f64_bounds = |lo, hi| lo.is_finite() and hi.is_finite() and lo < hi
+	high_f64 : U64 -> F64
+	high_f64 = |raw| raw.shr_zf_wrap(11).to_f64() * F64.from_bits(0x3ca0_0000_0000_0000)
+
+	pcg_f32 : U32 -> F32
+	pcg_f32 = |raw| F32.from_bits((0x3f80_0000.U32).bitwise_or(raw.bitwise_and(0x007f_ffff))) - 1.0
+
+	pcg_f64 : U64 -> F64
+	pcg_f64 = |raw| F64.from_bits((0x3ff0_0000_0000_0000.U64).bitwise_or(raw.bitwise_and(0x000f_ffff_ffff_ffff))) - 1.0
+
+	f32_with : F32, F32, Generator(state, F32) -> Try(Generator(state, F32), [NonFiniteBounds, EmptyRange])
+	f32_with = |lo, hi, unit| {
+		if (!lo.is_finite() or !hi.is_finite()) return Err(NonFiniteBounds)
+		if (lo >= hi) return Err(EmptyRange)
+		Ok(map(unit, |ratio| scale_ratio_f32(lo, hi, ratio)))
+	}
+
+	f64_with : F64, F64, Generator(state, F64) -> Try(Generator(state, F64), [NonFiniteBounds, EmptyRange])
+	f64_with = |lo, hi, unit| {
+		if (!lo.is_finite() or !hi.is_finite()) return Err(NonFiniteBounds)
+		if (lo >= hi) return Err(EmptyRange)
+		Ok(map(unit, |ratio| scale_ratio_f64(lo, hi, ratio)))
+	}
 
 	step_down_f32 : F32 -> F32
 	step_down_f32 = |a| {
@@ -305,6 +316,10 @@ Core :: [].{
 	unit_open_from_u64 : U64 -> F64
 	unit_open_from_u64 = |raw| (raw.shr_zf_wrap(12).to_f64() + 0.5) * two_pow_neg_52
 
+	## Above the stored support the cumulative probability is one.
+	cdf_at_index : List(F64), U64 -> F64
+	cdf_at_index = |cum, index| cum.get(index) ?? 1.0
+
 	## Smallest index `i` in `cum` such that `u < cum[i]` (clamped to the last element).
 	## Requires `cum` to be non-empty and monotonically non-decreasing.
 	upper_bound_f64 : List(F64), F64 -> U64
@@ -313,10 +328,7 @@ Core :: [].{
 		var $hi = cum.len() - 1
 		while $lo < $hi {
 			mid = $lo + ($hi - $lo) // 2
-			val = match cum.get(mid) {
-				Ok(v) => v
-				Err(OutOfBounds) => crash "Core.upper_bound_f64: midpoint out of bounds"
-			}
+			val = cdf_at_index(cum, mid)
 			if u < val {
 				$hi = mid
 			} else {
@@ -337,23 +349,29 @@ Core :: [].{
 two_pow_neg_52 : F64
 two_pow_neg_52 = F64.from_bits(0x3cb0_0000_0000_0000)
 
+check_weight : F64, U64 -> Try({}, [NegativeWeight(U64), NaNWeight(U64)])
+check_weight = |weight, index| {
+	if (weight.is_nan()) return Err(NaNWeight(index))
+	if (weight < 0.0) return Err(NegativeWeight(index))
+	Ok({})
+}
+
 rescaled_weight : F64, F64 -> F64
 rescaled_weight = |weight, scale| if (weight == scale) 1.0 else weight / scale
 
 ## Test exact decision boundaries without relying on a particular PRNG.
 expect {
-	unit = |_, _| |u| { value: u, state: u }
-	below = |_| |_| crash "positive weights reached the all-zero fallback"
-	equal_ok = [F64.from_bits(1), 1e-300, 1.0, 1e308, F64.highest, F64.infinity].all(
-		|w| {
-			g = Core.choice_weighted_with((A, w), [(Zero, 0.0), (B, w), (Zero, 0.0)], unit, below)
-			g(0.0).value == A and g(Core.step_down_f64(0.5)).value == A
-				and g(0.5).value == B and g(Core.step_down_f64(1.0)).value == B
-		},
-	)
-	skew = Core.choice_weighted_with((A, 5e307), [(B, 1.5e308)], unit, below)
-	infs = Core.choice_weighted_with((A, 1e308), [(B, F64.infinity), (C, F64.infinity)], unit, below)
-	equal_ok and skew(0.24).value == A and skew(0.26).value == B
+	unit = |u| { value: u, state: u }
+	below = |_| |u| { value: 1.U64, state: u }
+	var $equal_ok = True
+	for w in [F64.from_bits(1), 1e-300, 1.0, 1e308, F64.highest, F64.infinity] {
+		g = Core.choice_weighted_with((A, w), [(Zero, 0.0), (B, w), (Zero, 0.0)], unit, below)?
+		$equal_ok = $equal_ok and g(0.0).value == A and g(Core.step_down_f64(0.5)).value == A
+			and g(0.5).value == B and g(Core.step_down_f64(1.0)).value == B
+	}
+	skew = Core.choice_weighted_with((A, 5e307), [(B, 1.5e308)], unit, below)?
+	infs = Core.choice_weighted_with((A, 1e308), [(B, F64.infinity), (C, F64.infinity)], unit, below)?
+	$equal_ok and skew(0.24).value == A and skew(0.26).value == B
 		and infs(0.0).value == B and infs(0.5).value == C
 }
 
