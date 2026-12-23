@@ -106,6 +106,25 @@ Random :: [].{
 		Math : Math
 	}
 
+	## Draw values with less ceremony. `Simple` wraps a `State` and
+	## returns each value with the next `Simple` as a tuple. Pair it with
+	## `var` to keep threading the state.
+	##
+	## ```roc
+	## import rand.Random.Simple
+	##
+	## var $rng = Simple.seed(42)
+	## (attack, $rng) = $rng.int(6, 12)
+	## (pick, $rng) = $rng.choice(["Ada", "Bo", "Cy"])?
+	## ```
+	##
+	## `Simple.seed` uses xoshiro256++ on stream 0, the same as
+	## `Random.init({ seed })`. Methods that take arguments which can be
+	## invalid return `Try`. To draw from any other generator, call `draw`.
+	## To choose an algorithm or stream, build a `State` and wrap it with
+	## `Simple.from_state`.
+	Simple : Simple
+
 	## Describe a draw. Combine fields with Roc's record-builder syntax,
 	## then run the resulting generator with `Random.step`.
 	##
@@ -860,6 +879,153 @@ Random :: [].{
 	choice_weighted_try = |items| Core.choice_weighted_try_with(items, half_open_f64, below_u64)
 }
 
+# The `Random.Simple` type. It is defined here, outside `Random`, so its
+# method names do not shadow the `Random` functions they call.
+Simple :: { state : Random.State }.{
+
+	## Compare two values with `==`. Equal values replay the same draws.
+	##
+	## ```roc
+	## expect Simple.seed(42) == Simple.from_state(Random.init({ seed: 42 }))
+	## ```
+	is_eq : _
+
+	## Seed xoshiro256++ on stream 0.
+	##
+	## ```roc
+	## rng = Simple.seed(42)
+	## expect rng.to_state() == Random.init({ seed: 42 })
+	## ```
+	seed : U64 -> Simple
+	seed = |seed_num| { state: Random.init({ seed: seed_num }) }
+
+	## Wrap any `State`, for example one from `Random.init` with a
+	## different algorithm or stream.
+	##
+	## ```roc
+	## rng = Simple.from_state(Random.init({ seed: 42, algorithm: Philox }))
+	## ```
+	from_state : Random.State -> Simple
+	from_state = |state| { state: state }
+
+	## Return the wrapped `State` to continue with the full `Random` API.
+	##
+	## ```roc
+	## state = Simple.seed(42).to_state()
+	## ```
+	to_state : Simple -> Random.State
+	to_state = |Simple.({ state })| state
+
+	## Run any `Random` generator once.
+	##
+	## ```roc
+	## (byte, _) = Simple.seed(42).draw(Random.u8)
+	## ```
+	draw : Simple, Random.Generator(a) -> (a, Simple)
+	draw = |Simple.({ state }), generator| {
+		{ value, state: after } = generator(state)
+		(value, { state: after })
+	}
+
+	## Draw an integer between two bounds, including both ends. The
+	## order of the bounds does not matter.
+	##
+	## ```roc
+	## (roll, _) = Simple.seed(42).int(1, 6)
+	## ```
+	int : Simple, I64, I64 -> (I64, Simple)
+	int = |rng, lo, hi| rng.draw(Random.bounded_i64(lo, hi))
+
+	## Draw a float in `[0, 1)`.
+	##
+	## ```roc
+	## (x, _) = Simple.seed(42).float()
+	## ```
+	float : Simple -> (F64, Simple)
+	float = |rng| rng.draw(half_open_f64)
+
+	## Draw a float between two bounds. The result can equal the lower
+	## bound but not the upper one. The order of the bounds does not
+	## matter. NaN or infinite bounds give `Err(NonFiniteBounds)`, and
+	## equal bounds give `Err(EmptyRange)`.
+	##
+	## ```roc
+	## (x, _) = Simple.seed(42).uniform(0.0, 10.0)?
+	## ```
+	uniform : Simple, F64, F64 -> Try((F64, Simple), [NonFiniteBounds, EmptyRange])
+	uniform = |rng, a, b| {
+		(lo, hi) = if (b < a) (b, a) else (a, b)
+		generator = Random.f64(lo, hi)?
+		Ok(rng.draw(generator))
+	}
+
+	## Draw `True` or `False` with equal probability.
+	##
+	## ```roc
+	## (heads, _) = Simple.seed(42).bool()
+	## ```
+	bool : Simple -> (Bool, Simple)
+	bool = |rng| rng.draw(Random.bool)
+
+	## Draw from a normal distribution. Non-finite parameters or
+	## `std_dev <= 0.0` give `Err(InvalidParams)`. For truncation, pass
+	## `Random.normal` to `draw`.
+	##
+	## ```roc
+	## (height, _) = Simple.seed(42).normal(170.0, 8.0)?
+	## ```
+	normal : Simple, F64, F64 -> Try((F64, Simple), [InvalidParams])
+	normal = |rng, mean, std_dev|
+		match Random.normal({ mean, std_dev }) {
+			Ok(generator) => Ok(rng.draw(generator))
+			Err(_) => Err(InvalidParams)
+		}
+
+	## Pick one item uniformly. An empty list gives `Err(ListWasEmpty)`.
+	##
+	## ```roc
+	## (name, _) = Simple.seed(42).choice(["Ada", "Bo", "Cy"])?
+	## ```
+	choice : Simple, List(a) -> Try((a, Simple), [ListWasEmpty])
+	choice = |rng, items| {
+		generator = Random.choice_try(items)?
+		Ok(rng.draw(generator))
+	}
+
+	## Pick `count` distinct positions from `items` without replacement,
+	## in random order. Asking for more items than the list holds gives
+	## `Err(NotEnoughItems)`.
+	##
+	## ```roc
+	## (hand, _) = Simple.seed(42).sample(["A", "K", "Q", "J", "10"], 2)?
+	## ```
+	sample : Simple, List(a), U64 -> Try((List(a), Simple), [NotEnoughItems])
+	sample = |rng, items, count| {
+		len = items.len()
+		if count > len {
+			return Err(NotEnoughItems)
+		}
+
+		# Partial Fisher-Yates: only the first `count` positions are drawn.
+		var $items = items
+		var $rng = rng
+		for i in 0.U64..<count {
+			(j, $rng) = $rng.draw(Random.bounded_u64(i, len - 1))
+			# Both indices are below `len`, so `swap` always succeeds.
+			$items = $items.swap(i, j) ?? $items
+		}
+		Ok(($items.take_first(count), $rng))
+	}
+
+	## Return a uniformly shuffled copy of `items`.
+	##
+	## ```roc
+	## (deck, _) = Simple.seed(42).shuffle([1, 2, 3, 4, 5])
+	## ```
+	shuffle : Simple, List(a) -> (List(a), Simple)
+	shuffle = |rng, items| rng.draw(Random.shuffle(items))
+}
+
 # Internal helpers -------------------------------------------------------------
 
 dispatch : Xoshiro.Generator(a), Pcg.Generator(a), Philox.Generator(a) -> Random.Generator(a)
@@ -1384,4 +1550,134 @@ expect {
 			and Random.list(Random.choice_weighted((0.U64, 0.5), weights)?, 16)(rph).value == Philox.list(Philox.choice_weighted((0.U64, 0.5), weights)?, 16)(aph).value
 
 	x_ok and p_ok and ph_ok
+}
+
+## Simple.seed matches Random.init, and each Simple method matches the Random generator it wraps.
+expect {
+	test_many_seeds(
+		|s| {
+			state = Random.init({ seed: s })
+			rng = Random.Simple.seed(s)
+			items = [10.U64, 20, 30, 40, 50]
+
+			(roll, after_roll) = rng.int(-3, 9)
+			(x, after_x) = rng.float()
+			(heads, after_heads) = rng.bool()
+			(deck, after_deck) = rng.shuffle(items)
+			(byte, after_byte) = rng.draw(Random.u8)
+
+			rng.to_state() == state
+				and Random.Simple.from_state(state).to_state() == state
+				and Random.step(state, Random.bounded_i64(-3, 9)) == { value: roll, state: after_roll.to_state() }
+				and Random.step(state, Random.bool) == { value: heads, state: after_heads.to_state() }
+				and Random.step(state, Random.shuffle(items)) == { value: deck, state: after_deck.to_state() }
+				and Random.step(state, Random.u8) == { value: byte, state: after_byte.to_state() }
+				and x >= 0.0
+				and x < 1.0
+				and after_x.to_state() == Random.u64(state).state
+		},
+	)
+}
+
+## Simple.int and Simple.uniform accept bounds in either order.
+expect {
+	test_many_seeds(
+		|s| {
+			rng = Random.Simple.seed(s)
+			forward = rng.uniform(-2.0, 5.0)
+			reversed = rng.uniform(5.0, -2.0)
+			in_range = match forward {
+				Ok((x, _)) => x >= -2.0 and x < 5.0
+				Err(_) => False
+			}
+
+			rng.int(1, 6) == rng.int(6, 1) and forward == reversed and in_range
+		},
+	)
+}
+
+## Simple methods return errors for invalid arguments instead of crashing.
+expect {
+	rng = Random.Simple.seed(42)
+	empty : List(U8)
+	empty = []
+
+	non_finite = match rng.uniform(0.0, F64.nan) {
+		Err(NonFiniteBounds) => True
+		_ => False
+	}
+	infinite = match rng.uniform(F64.infinity, 0.0) {
+		Err(NonFiniteBounds) => True
+		_ => False
+	}
+	equal = match rng.uniform(1.0, 1.0) {
+		Err(EmptyRange) => True
+		_ => False
+	}
+	bad_std_dev = match rng.normal(0.0, -1.0) {
+		Err(InvalidParams) => True
+		_ => False
+	}
+	nan_mean = match rng.normal(F64.nan, 1.0) {
+		Err(InvalidParams) => True
+		_ => False
+	}
+	no_items = match rng.choice(empty) {
+		Err(ListWasEmpty) => True
+		_ => False
+	}
+	too_many = match rng.sample([1, 2, 3], 4) {
+		Err(NotEnoughItems) => True
+		_ => False
+	}
+
+	non_finite and infinite and equal and bad_std_dev and nan_mean and no_items and too_many
+}
+
+## Simple.normal and Simple.choice match the Random generators they wrap.
+expect {
+	state = Random.init({ seed: 7 })
+	rng = Random.Simple.seed(7)
+	names = ["Ada", "Bo", "Cy"]
+
+	normal_ok = match (rng.normal(170.0, 8.0), Random.normal({ mean: 170.0, std_dev: 8.0 })) {
+		(Ok((h, after)), Ok(gen)) => Random.step(state, gen) == { value: h, state: after.to_state() }
+		_ => False
+	}
+	choice_ok = match (rng.choice(names), Random.choice_try(names)) {
+		(Ok((name, after)), Ok(gen)) => Random.step(state, gen) == { value: name, state: after.to_state() }
+		_ => False
+	}
+
+	normal_ok and choice_ok
+}
+
+## Simple.sample draws distinct items, and every item can appear.
+expect {
+	items = (0.U64..<10).iter().collect()
+
+	var $ok = True
+	var $seen = Set.empty()
+	for s in 0.U64..<100 {
+		match Random.Simple.seed(s).sample(items, 3) {
+			Ok((picked, _)) => {
+				$ok = $ok and picked.len() == 3 and Set.from_list(picked).len() == 3 and picked.all(|x| x < 10)
+				$seen = $seen.union(Set.from_list(picked))
+			}
+			Err(_) => {
+				$ok = False
+			}
+		}
+	}
+
+	whole = match Random.Simple.seed(1).sample(items, 10) {
+		Ok((picked, _)) => picked.sum() == items.sum()
+		Err(_) => False
+	}
+	nothing = match Random.Simple.seed(1).sample(items, 0) {
+		Ok((picked, after)) => picked == [] and after == Random.Simple.seed(1)
+		Err(_) => False
+	}
+
+	$ok and $seen.len() == 10 and whole and nothing
 }
