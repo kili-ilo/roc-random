@@ -1011,8 +1011,12 @@ Simple :: { state : Random.State }.{
 		var $rng = rng
 		for i in 0.U64..<count {
 			(j, $rng) = $rng.draw(Random.bounded_u64(i, len - 1))
-			# Both indices are below `len`, so `swap` always succeeds.
-			$items = $items.swap(i, j) ?? $items
+
+			$items = match $items.swap(i, j) {
+                Ok(swapped) => swapped
+                # Unreachable: both indices are below `len`.
+                Err(OutOfBounds) => return Err(NotEnoughItems)
+            }
 		}
 		Ok(($items.take_first(count), $rng))
 	}
