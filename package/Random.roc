@@ -1013,10 +1013,10 @@ Simple :: { state : Random.State }.{
 			(j, $rng) = $rng.draw(Random.bounded_u64(i, len - 1))
 
 			$items = match $items.swap(i, j) {
-                Ok(swapped) => swapped
-                # Unreachable: both indices are below `len`.
-                Err(OutOfBounds) => return Err(NotEnoughItems)
-            }
+				Ok(swapped) => swapped
+				# Unreachable: both indices are below `len`.
+				Err(OutOfBounds) => return Err(NotEnoughItems)
+			}
 		}
 		Ok(($items.take_first(count), $rng))
 	}
