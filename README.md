@@ -33,6 +33,37 @@ A generator describes what to draw. `step` runs it and returns `{ value, state }
 
 For a handful of dice, pass `Random.list(die, 5)` to `step`. Integer bounds include both ends. Float bounds include the lower end and exclude the upper end.
 
+## Simple interface
+
+`Random.Simple` takes care of more of the work in exchange for less control. Each method returns the value and the next `Simple` as a tuple, so you can keep drawing with `var`.
+
+```roc
+import rand.Random.Simple
+
+party = |seed_num| {
+    var $rng = Simple.seed(seed_num)
+    (roll, $rng) = $rng.int(1, 6)
+    (leader, $rng) = $rng.choice(["Ada", "Bo", "Cy"])?
+    (scouts, $rng) = $rng.sample(["Dee", "Eli", "Fay"], 2)?
+    (weather, _) = $rng.uniform(0.0, 1.0)?
+    Ok({ roll, leader, scouts, weather })
+}
+```
+
+| Method | Returns |
+| --- | --- |
+| `int(lo, hi)` | An `I64` between the bounds, including both ends |
+| `float()` | An `F64` in `[0, 1)` |
+| `uniform(lo, hi)` | An `F64` in `[lo, hi)`, or `Err(NonFiniteBounds)` or `Err(EmptyRange)` |
+| `bool()` | `True` or `False` |
+| `normal(mean, std_dev)` | An `F64`, or `Err(InvalidParams)` |
+| `choice(items)` | One item, or `Err(ListWasEmpty)` |
+| `sample(items, count)` | `count` items without replacement, or `Err(NotEnoughItems)` |
+| `shuffle(items)` | A shuffled copy |
+| `draw(generator)` | A value from any `Random` generator |
+
+`Simple.seed` uses xoshiro256++ on stream 0, so it gives the same values as `Random.init({ seed })`. `int` and `uniform` accept bounds in either order. Only methods whose arguments can be invalid return `Try`. To pick an algorithm or stream, wrap a state with `Simple.from_state(Random.init({ seed: 42, algorithm: Philox }))`. Call `to_state()` to go back to the full API. See [simple-interface.roc](examples/simple-interface.roc).
+
 ## Distributions
 
 Build the generator once and reuse it. Constructors check their arguments up front. Inside a function that returns `Try`, use `?` to pass errors back to the caller.
@@ -130,6 +161,7 @@ Run any file with `roc examples/<name>.roc`. The examples use the local package 
 | --- | --- |
 | Draw integers and roll dice | [One number](examples/simple.roc), [a list](examples/numbers.roc), [dice](examples/dice.roc) |
 | Build records | [RGBA color](examples/color.roc), [encounter](examples/encounter.roc), [record builder](examples/record-builder.roc) |
+| Draw with less ceremony | [`Random.Simple`](examples/simple-interface.roc) |
 | Reuse the state and split streams | [Consecutive draws](examples/state-threading.roc), [numbered streams and jumps](examples/variants.roc) |
 | Sample distributions | [Normal, Poisson, binomial and PERT](examples/distributions.roc) |
 | Jump, rewind and seek | [Algorithm-specific operations](examples/advanced.roc) |
